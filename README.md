@@ -2,6 +2,13 @@
 
 English-language Meta Quest 3 prototype for voice-first interior decoration.
 
+Private repository collaborators can clone the project with:
+
+```bash
+git clone https://github.com/arhis222/NESTRA-Voice-VR.git
+cd NESTRA-Voice-VR
+```
+
 The user can say or type a request such as:
 
 > Replace the sofa with a bigger blue model, move the table closer, and add two lamps.
