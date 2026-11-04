@@ -1,0 +1,620 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.XR;
+
+namespace MemoryRoom
+{
+    public enum ToolMode
+    {
+        Furniture,
+        Paint,
+        Note
+    }
+
+    /// <summary>
+    /// Self-contained Quest/OpenXR prototype. The scene is generated at runtime so the
+    /// project remains easy to open, test, and replace with a reconstructed room later.
+    /// </summary>
+    public sealed class MemoryRoomRuntime : MonoBehaviour
+    {
+        private const float EyeHeight = 1.65f;
+        private const float RayLength = 12f;
+
+        private readonly List<GameObject> furnitureTemplates = new();
+        private readonly List<string> noteTemplates = new()
+        {
+            "Replace this item",
+            "Measure this area",
+            "Keep this object"
+        };
+
+        private Transform rig;
+        private Camera playerCamera;
+        private Transform leftController;
+        private Transform rightController;
+        private LineRenderer rightRay;
+        private TextMesh hud;
+
+        private InputDevice leftDevice;
+        private InputDevice rightDevice;
+        private ToolMode mode;
+        private int furnitureIndex;
+        private int noteIndex;
+        private GameObject preview;
+        private GameObject grabbed;
+        private Transform grabbedOriginalParent;
+        private LineRenderer activeStroke;
+        private Vector3 lastStrokePoint;
+
+        private bool previousPrimary;
+        private bool previousSecondary;
+        private bool previousLeftPrimary;
+        private bool previousGrip;
+        private float previewYaw;
+        private float desktopPitch;
+        private float desktopYaw;
+        private int noteCounter;
+
+        private Material roomMaterial;
+        private Material accentMaterial;
+        private Material previewMaterial;
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
+        private static void EnsureRuntime()
+        {
+            if (FindAnyObjectByType<MemoryRoomRuntime>() == null)
+            {
+                new GameObject("MemoryRoom Runtime").AddComponent<MemoryRoomRuntime>();
+            }
+        }
+
+        private void Awake()
+        {
+            Application.targetFrameRate = 72;
+            QualitySettings.vSyncCount = 0;
+            CreateMaterials();
+            BuildRoom();
+            BuildFurnitureTemplates();
+            BuildRig();
+            BuildInstructionBoard();
+            SetMode(ToolMode.Furniture);
+            if (GetComponent<NestraVoiceAssistant>() == null)
+                gameObject.AddComponent<NestraVoiceAssistant>();
+        }
+
+        private void Update()
+        {
+            RefreshDevices();
+            UpdateTrackedPoses();
+            UpdateLocomotion();
+            UpdateToolSelection();
+            UpdateRay();
+            UpdateToolAction();
+            UpdateGrab();
+            UpdateHud();
+        }
+
+        private void CreateMaterials()
+        {
+            roomMaterial = MakeMaterial(new Color(0.73f, 0.77f, 0.82f), "Room Material");
+            accentMaterial = MakeMaterial(new Color(0.16f, 0.72f, 0.82f), "Accent Material");
+            previewMaterial = MakeMaterial(new Color(0.22f, 0.86f, 0.55f, 0.42f), "Preview Material");
+            previewMaterial.SetFloat("_Surface", 1f);
+            previewMaterial.color = new Color(0.22f, 0.86f, 0.55f, 0.42f);
+        }
+
+        private static Material MakeMaterial(Color color, string materialName)
+        {
+            Shader shader = Shader.Find("Universal Render Pipeline/Lit") ?? Shader.Find("Standard");
+            var material = new Material(shader) { name = materialName, color = color };
+            return material;
+        }
+
+        private void BuildRoom()
+        {
+            var environment = new GameObject("Generated Room").transform;
+            CreateCube("Floor", new Vector3(0f, -0.05f, 0f), new Vector3(8f, 0.1f, 8f), roomMaterial, environment);
+            CreateCube("Back Wall", new Vector3(0f, 1.5f, 4f), new Vector3(8f, 3f, 0.1f), roomMaterial, environment);
+            CreateCube("Left Wall", new Vector3(-4f, 1.5f, 0f), new Vector3(0.1f, 3f, 8f), roomMaterial, environment);
+            CreateCube("Right Wall", new Vector3(4f, 1.5f, 0f), new Vector3(0.1f, 3f, 8f), roomMaterial, environment);
+
+            var rug = CreateCube("Rug", new Vector3(0f, 0.015f, 1f), new Vector3(3.5f, 0.025f, 2.4f),
+                MakeMaterial(new Color(0.16f, 0.34f, 0.42f), "Rug"), environment);
+            rug.GetComponent<Collider>().enabled = false;
+
+            Texture2D panorama = Resources.Load<Texture2D>("Panorama");
+            if (panorama != null)
+            {
+                GameObject sphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+                sphere.name = "Panorama Backdrop";
+                sphere.transform.SetParent(environment);
+                sphere.transform.position = new Vector3(0f, EyeHeight, 0f);
+                sphere.transform.localScale = new Vector3(22f, 22f, -22f);
+                Destroy(sphere.GetComponent<Collider>());
+                Shader unlit = Shader.Find("Universal Render Pipeline/Unlit") ?? Shader.Find("Unlit/Texture");
+                Material panoMaterial = new Material(unlit) { name = "Panorama Material", mainTexture = panorama };
+                sphere.GetComponent<Renderer>().material = panoMaterial;
+            }
+
+            var lightObject = new GameObject("Main Light");
+            var light = lightObject.AddComponent<Light>();
+            light.type = LightType.Directional;
+            light.intensity = 1.2f;
+            lightObject.transform.rotation = Quaternion.Euler(50f, -30f, 0f);
+            RenderSettings.ambientLight = new Color(0.52f, 0.55f, 0.62f);
+        }
+
+        private void BuildFurnitureTemplates()
+        {
+            furnitureTemplates.Add(CreateChairTemplate());
+            furnitureTemplates.Add(CreateTableTemplate());
+            furnitureTemplates.Add(CreateLampTemplate());
+            furnitureTemplates.Add(CreateSofaTemplate());
+            foreach (GameObject template in furnitureTemplates)
+            {
+                FurnitureMarker marker = template.GetComponent<FurnitureMarker>();
+                marker.Id = "template-" + template.name.ToLowerInvariant();
+                marker.Kind = template.name.ToLowerInvariant();
+                marker.ColorName = "default";
+                marker.IsTemplate = true;
+                template.SetActive(false);
+            }
+        }
+
+        private GameObject CreateChairTemplate()
+        {
+            var root = NewFurnitureRoot("Chair");
+            AddFurniturePart(root.transform, "Seat", new Vector3(0f, 0.48f, 0f), new Vector3(0.65f, 0.12f, 0.65f), new Color(0.85f, 0.48f, 0.22f));
+            AddFurniturePart(root.transform, "Back", new Vector3(0f, 0.92f, 0.28f), new Vector3(0.65f, 0.78f, 0.1f), new Color(0.85f, 0.48f, 0.22f));
+            foreach (Vector3 p in new[] { new Vector3(-0.25f, 0.22f, -0.24f), new Vector3(0.25f, 0.22f, -0.24f), new Vector3(-0.25f, 0.22f, 0.24f), new Vector3(0.25f, 0.22f, 0.24f) })
+                AddFurniturePart(root.transform, "Leg", p, new Vector3(0.09f, 0.44f, 0.09f), new Color(0.32f, 0.20f, 0.13f));
+            return root;
+        }
+
+        private GameObject CreateTableTemplate()
+        {
+            var root = NewFurnitureRoot("Table");
+            AddFurniturePart(root.transform, "Top", new Vector3(0f, 0.76f, 0f), new Vector3(1.55f, 0.12f, 0.9f), new Color(0.55f, 0.31f, 0.15f));
+            foreach (Vector3 p in new[] { new Vector3(-0.65f, 0.38f, -0.33f), new Vector3(0.65f, 0.38f, -0.33f), new Vector3(-0.65f, 0.38f, 0.33f), new Vector3(0.65f, 0.38f, 0.33f) })
+                AddFurniturePart(root.transform, "Leg", p, new Vector3(0.1f, 0.76f, 0.1f), new Color(0.30f, 0.18f, 0.1f));
+            return root;
+        }
+
+        private GameObject CreateLampTemplate()
+        {
+            var root = NewFurnitureRoot("Lamp");
+            AddFurniturePart(root.transform, "Base", new Vector3(0f, 0.08f, 0f), new Vector3(0.45f, 0.16f, 0.45f), new Color(0.18f, 0.18f, 0.2f));
+            AddFurniturePart(root.transform, "Stem", new Vector3(0f, 0.85f, 0f), new Vector3(0.08f, 1.55f, 0.08f), new Color(0.18f, 0.18f, 0.2f));
+            AddFurniturePart(root.transform, "Shade", new Vector3(0f, 1.62f, 0f), new Vector3(0.7f, 0.55f, 0.7f), new Color(0.95f, 0.82f, 0.42f));
+            return root;
+        }
+
+        private GameObject CreateSofaTemplate()
+        {
+            var root = NewFurnitureRoot("Sofa");
+            AddFurniturePart(root.transform, "Base", new Vector3(0f, 0.32f, 0f), new Vector3(2.2f, 0.55f, 0.9f), new Color(0.22f, 0.52f, 0.62f));
+            AddFurniturePart(root.transform, "Back", new Vector3(0f, 0.9f, 0.35f), new Vector3(2.2f, 0.8f, 0.22f), new Color(0.22f, 0.52f, 0.62f));
+            AddFurniturePart(root.transform, "Left Arm", new Vector3(-1.02f, 0.68f, 0f), new Vector3(0.2f, 0.68f, 0.9f), new Color(0.18f, 0.45f, 0.54f));
+            AddFurniturePart(root.transform, "Right Arm", new Vector3(1.02f, 0.68f, 0f), new Vector3(0.2f, 0.68f, 0.9f), new Color(0.18f, 0.45f, 0.54f));
+            return root;
+        }
+
+        private static GameObject NewFurnitureRoot(string furnitureName)
+        {
+            var root = new GameObject(furnitureName);
+            root.AddComponent<FurnitureMarker>();
+            return root;
+        }
+
+        private static void AddFurniturePart(Transform root, string partName, Vector3 localPosition, Vector3 localScale, Color color)
+        {
+            GameObject part = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            part.name = partName;
+            part.transform.SetParent(root, false);
+            part.transform.localPosition = localPosition;
+            part.transform.localScale = localScale;
+            part.GetComponent<Renderer>().material = MakeMaterial(color, partName + " Material");
+        }
+
+        private void BuildRig()
+        {
+            rig = new GameObject("XR Rig").transform;
+            rig.position = new Vector3(0f, 0f, -2.6f);
+
+            var cameraObject = new GameObject("XR Camera");
+            cameraObject.transform.SetParent(rig, false);
+            cameraObject.transform.localPosition = new Vector3(0f, EyeHeight, 0f);
+            playerCamera = cameraObject.AddComponent<Camera>();
+            playerCamera.nearClipPlane = 0.05f;
+            cameraObject.AddComponent<AudioListener>();
+
+            leftController = CreateController("Left Controller", new Color(0.9f, 0.42f, 0.28f), new Vector3(-0.25f, 1.25f, 0.45f));
+            rightController = CreateController("Right Controller", new Color(0.15f, 0.75f, 0.9f), new Vector3(0.25f, 1.25f, 0.45f));
+
+            rightRay = rightController.gameObject.AddComponent<LineRenderer>();
+            rightRay.positionCount = 2;
+            rightRay.startWidth = 0.008f;
+            rightRay.endWidth = 0.002f;
+            rightRay.material = accentMaterial;
+            rightRay.useWorldSpace = true;
+        }
+
+        private Transform CreateController(string controllerName, Color color, Vector3 fallbackLocalPosition)
+        {
+            var root = new GameObject(controllerName).transform;
+            root.SetParent(rig, false);
+            root.localPosition = fallbackLocalPosition;
+            GameObject body = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            body.name = "Visual";
+            body.transform.SetParent(root, false);
+            body.transform.localScale = new Vector3(0.06f, 0.06f, 0.18f);
+            body.transform.localPosition = new Vector3(0f, 0f, 0.06f);
+            body.GetComponent<Renderer>().material = MakeMaterial(color, controllerName + " Material");
+            Destroy(body.GetComponent<Collider>());
+            return root;
+        }
+
+        private void BuildInstructionBoard()
+        {
+            GameObject board = CreateCube("Instruction Board", new Vector3(0f, 1.75f, 3.88f), new Vector3(3.7f, 1.35f, 0.06f),
+                MakeMaterial(new Color(0.06f, 0.09f, 0.13f), "Board Material"));
+            board.GetComponent<Collider>().enabled = false;
+
+            hud = CreateText("HUD", board.transform, new Vector3(0f, 0f, -0.04f), 0.055f, Color.white,
+                TextAnchor.MiddleCenter, TextAlignment.Center);
+            hud.transform.localRotation = Quaternion.Euler(0f, 180f, 0f);
+        }
+
+        private void RefreshDevices()
+        {
+            if (!leftDevice.isValid) leftDevice = InputDevices.GetDeviceAtXRNode(XRNode.LeftHand);
+            if (!rightDevice.isValid) rightDevice = InputDevices.GetDeviceAtXRNode(XRNode.RightHand);
+        }
+
+        private void UpdateTrackedPoses()
+        {
+            bool xrActive = TryApplyPose(XRNode.CenterEye, playerCamera.transform) |
+                            TryApplyPose(XRNode.LeftHand, leftController) |
+                            TryApplyPose(XRNode.RightHand, rightController);
+
+            if (!xrActive)
+            {
+                UpdateDesktopCamera();
+            }
+        }
+
+        private bool TryApplyPose(XRNode node, Transform target)
+        {
+            InputDevice device = InputDevices.GetDeviceAtXRNode(node);
+            if (!device.isValid ||
+                !device.TryGetFeatureValue(CommonUsages.devicePosition, out Vector3 position) ||
+                !device.TryGetFeatureValue(CommonUsages.deviceRotation, out Quaternion rotation))
+                return false;
+            target.localPosition = position;
+            target.localRotation = rotation;
+            return true;
+        }
+
+        private void UpdateDesktopCamera()
+        {
+            if (Input.GetMouseButton(1))
+            {
+                desktopYaw += Input.GetAxis("Mouse X") * 2.5f;
+                desktopPitch = Mathf.Clamp(desktopPitch - Input.GetAxis("Mouse Y") * 2.5f, -75f, 75f);
+            }
+            playerCamera.transform.localRotation = Quaternion.Euler(desktopPitch, desktopYaw, 0f);
+            rightController.position = playerCamera.transform.position + playerCamera.transform.right * 0.22f - playerCamera.transform.up * 0.18f + playerCamera.transform.forward * 0.35f;
+            rightController.rotation = playerCamera.transform.rotation;
+            leftController.position = playerCamera.transform.position - playerCamera.transform.right * 0.22f - playerCamera.transform.up * 0.18f + playerCamera.transform.forward * 0.35f;
+            leftController.rotation = playerCamera.transform.rotation;
+        }
+
+        private void UpdateLocomotion()
+        {
+            Vector2 move = Vector2.zero;
+            leftDevice.TryGetFeatureValue(CommonUsages.primary2DAxis, out move);
+            if (move.sqrMagnitude < 0.01f)
+                move = new Vector2(Input.GetAxisRaw("Horizontal"), Input.GetAxisRaw("Vertical"));
+
+            Vector3 forward = Vector3.ProjectOnPlane(playerCamera.transform.forward, Vector3.up).normalized;
+            Vector3 right = Vector3.ProjectOnPlane(playerCamera.transform.right, Vector3.up).normalized;
+            rig.position += (forward * move.y + right * move.x) * (2f * Time.deltaTime);
+        }
+
+        private void UpdateToolSelection()
+        {
+            bool primary = ReadButton(rightDevice, CommonUsages.primaryButton) || Input.GetKey(KeyCode.Tab);
+            bool secondary = ReadButton(rightDevice, CommonUsages.secondaryButton) || Input.GetKey(KeyCode.Backspace) || Input.GetKey(KeyCode.Delete);
+            bool leftPrimary = ReadButton(leftDevice, CommonUsages.primaryButton) || Input.GetKey(KeyCode.C);
+
+            if (primary && !previousPrimary)
+                SetMode((ToolMode)(((int)mode + 1) % Enum.GetValues(typeof(ToolMode)).Length));
+
+            if (leftPrimary && !previousLeftPrimary)
+            {
+                if (mode == ToolMode.Furniture)
+                {
+                    furnitureIndex = (furnitureIndex + 1) % furnitureTemplates.Count;
+                    RebuildPreview();
+                }
+                else if (mode == ToolMode.Note)
+                {
+                    noteIndex = (noteIndex + 1) % noteTemplates.Count;
+                }
+            }
+
+            if (secondary && !previousSecondary)
+                DeleteAimedObject();
+
+            previousPrimary = primary;
+            previousSecondary = secondary;
+            previousLeftPrimary = leftPrimary;
+        }
+
+        private void UpdateRay()
+        {
+            Ray ray = new(rightController.position, rightController.forward);
+            Vector3 end = ray.origin + ray.direction * RayLength;
+            if (Physics.Raycast(ray, out RaycastHit hit, RayLength)) end = hit.point;
+            rightRay.SetPosition(0, ray.origin);
+            rightRay.SetPosition(1, end);
+
+            if (preview != null && mode == ToolMode.Furniture)
+            {
+                if (Physics.Raycast(ray, out hit, RayLength) && Vector3.Dot(hit.normal, Vector3.up) > 0.65f)
+                {
+                    preview.SetActive(true);
+                    preview.transform.position = hit.point;
+                    preview.transform.rotation = Quaternion.Euler(0f, previewYaw, 0f);
+                }
+                else
+                {
+                    preview.SetActive(false);
+                }
+
+                Vector2 rotate = Vector2.zero;
+                rightDevice.TryGetFeatureValue(CommonUsages.primary2DAxis, out rotate);
+                float keyboardRotation = (Input.GetKey(KeyCode.E) ? 1f : 0f) - (Input.GetKey(KeyCode.Q) ? 1f : 0f);
+                previewYaw += (rotate.x + keyboardRotation) * 90f * Time.deltaTime;
+            }
+        }
+
+        private void UpdateToolAction()
+        {
+            bool trigger = ReadFloat(rightDevice, CommonUsages.trigger) > 0.65f || Input.GetMouseButton(0);
+
+            switch (mode)
+            {
+                case ToolMode.Furniture:
+                    if (trigger && activeStroke == null && preview != null && preview.activeSelf)
+                    {
+                        PlaceFurniture();
+                        activeStroke = CreateSentinelStroke();
+                    }
+                    if (!trigger && activeStroke != null)
+                    {
+                        Destroy(activeStroke.gameObject);
+                        activeStroke = null;
+                    }
+                    break;
+
+                case ToolMode.Paint:
+                    if (trigger) AddPaintPoint();
+                    else activeStroke = null;
+                    break;
+
+                case ToolMode.Note:
+                    if (trigger && activeStroke == null)
+                    {
+                        PlaceNote();
+                        activeStroke = CreateSentinelStroke();
+                    }
+                    if (!trigger && activeStroke != null)
+                    {
+                        Destroy(activeStroke.gameObject);
+                        activeStroke = null;
+                    }
+                    break;
+            }
+        }
+
+        private void UpdateGrab()
+        {
+            bool grip = ReadFloat(rightDevice, CommonUsages.grip) > 0.65f || Input.GetKey(KeyCode.G);
+            if (grip && !previousGrip)
+            {
+                Ray ray = new(rightController.position, rightController.forward);
+                if (Physics.Raycast(ray, out RaycastHit hit, RayLength))
+                {
+                    FurnitureMarker marker = hit.collider.GetComponentInParent<FurnitureMarker>();
+                    if (marker != null)
+                    {
+                        grabbed = marker.gameObject;
+                        grabbedOriginalParent = grabbed.transform.parent;
+                        grabbed.transform.SetParent(rightController, true);
+                        SendHaptic(rightDevice);
+                    }
+                }
+            }
+            else if (!grip && previousGrip && grabbed != null)
+            {
+                grabbed.transform.SetParent(grabbedOriginalParent, true);
+                Vector3 p = grabbed.transform.position;
+                grabbed.transform.position = new Vector3(p.x, 0f, p.z);
+                grabbed.transform.rotation = Quaternion.Euler(0f, grabbed.transform.eulerAngles.y, 0f);
+                grabbed = null;
+            }
+            previousGrip = grip;
+        }
+
+        private void SetMode(ToolMode newMode)
+        {
+            mode = newMode;
+            if (preview != null) Destroy(preview);
+            preview = null;
+            activeStroke = null;
+            if (mode == ToolMode.Furniture) RebuildPreview();
+        }
+
+        private void RebuildPreview()
+        {
+            if (preview != null) Destroy(preview);
+            preview = Instantiate(furnitureTemplates[furnitureIndex]);
+            preview.name = "Placement Preview";
+            preview.SetActive(true);
+            foreach (Collider collider in preview.GetComponentsInChildren<Collider>()) collider.enabled = false;
+            foreach (Renderer renderer in preview.GetComponentsInChildren<Renderer>()) renderer.material = previewMaterial;
+        }
+
+        private void PlaceFurniture()
+        {
+            GameObject placed = Instantiate(furnitureTemplates[furnitureIndex]);
+            placed.name = furnitureTemplates[furnitureIndex].name + " " + DateTime.Now.Ticks;
+            placed.transform.SetPositionAndRotation(preview.transform.position, preview.transform.rotation);
+            FurnitureMarker marker = placed.GetComponent<FurnitureMarker>();
+            marker.Id = Guid.NewGuid().ToString("N");
+            marker.Kind = furnitureTemplates[furnitureIndex].name.ToLowerInvariant();
+            marker.ColorName = "default";
+            marker.IsTemplate = false;
+            placed.SetActive(true);
+            SendHaptic(rightDevice);
+        }
+
+        private void AddPaintPoint()
+        {
+            Vector3 point = rightController.position + rightController.forward * 0.12f;
+            if (activeStroke == null)
+            {
+                GameObject stroke = new("Paint Stroke");
+                activeStroke = stroke.AddComponent<LineRenderer>();
+                activeStroke.material = MakeMaterial(new Color(1f, 0.28f, 0.18f), "Paint");
+                activeStroke.startWidth = 0.025f;
+                activeStroke.endWidth = 0.025f;
+                activeStroke.useWorldSpace = true;
+                activeStroke.positionCount = 1;
+                activeStroke.SetPosition(0, point);
+                lastStrokePoint = point;
+                SendHaptic(rightDevice, 0.15f, 0.08f);
+                return;
+            }
+
+            if (Vector3.Distance(point, lastStrokePoint) < 0.015f) return;
+            activeStroke.positionCount++;
+            activeStroke.SetPosition(activeStroke.positionCount - 1, point);
+            lastStrokePoint = point;
+        }
+
+        private LineRenderer CreateSentinelStroke()
+        {
+            GameObject sentinel = new("Input Debounce");
+            sentinel.hideFlags = HideFlags.HideInHierarchy;
+            return sentinel.AddComponent<LineRenderer>();
+        }
+
+        private void PlaceNote()
+        {
+            Ray ray = new(rightController.position, rightController.forward);
+            if (!Physics.Raycast(ray, out RaycastHit hit, RayLength)) return;
+
+            var note = new GameObject("Spatial Note " + (++noteCounter));
+            note.transform.position = hit.point + hit.normal * 0.025f;
+            note.transform.rotation = Quaternion.LookRotation(-hit.normal, Vector3.up);
+            var marker = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            marker.name = "Note Card";
+            marker.transform.SetParent(note.transform, false);
+            marker.transform.localScale = new Vector3(0.42f, 0.28f, 0.025f);
+            marker.GetComponent<Renderer>().material = MakeMaterial(new Color(1f, 0.82f, 0.2f), "Note Material");
+            CreateText("Note Text", note.transform, new Vector3(0f, 0f, -0.02f), 0.035f, Color.black,
+                TextAnchor.MiddleCenter, TextAlignment.Center).text = noteTemplates[noteIndex];
+            note.transform.Rotate(0f, 180f, 0f, Space.Self);
+            SendHaptic(rightDevice);
+        }
+
+        private void DeleteAimedObject()
+        {
+            Ray ray = new(rightController.position, rightController.forward);
+            if (!Physics.Raycast(ray, out RaycastHit hit, RayLength)) return;
+            FurnitureMarker marker = hit.collider.GetComponentInParent<FurnitureMarker>();
+            if (marker != null)
+            {
+                Destroy(marker.gameObject);
+                SendHaptic(rightDevice, 0.65f, 0.12f);
+                return;
+            }
+            if (hit.collider.transform.parent != null && hit.collider.transform.parent.name.StartsWith("Spatial Note"))
+            {
+                Destroy(hit.collider.transform.parent.gameObject);
+                SendHaptic(rightDevice, 0.65f, 0.12f);
+            }
+        }
+
+        private void UpdateHud()
+        {
+            if (hud == null) return;
+            string selection = mode switch
+            {
+                ToolMode.Furniture => furnitureTemplates[furnitureIndex].name,
+                ToolMode.Paint => "Red 3D brush",
+                ToolMode.Note => noteTemplates[noteIndex],
+                _ => string.Empty
+            };
+            hud.text =
+                "MEMORYROOM VR\n\n" +
+                $"MODE: {mode.ToString().ToUpper()}  |  {selection}\n\n" +
+                "Quest: A change tool • X change item • Trigger use\n" +
+                "Grip grab • B delete • Left stick move • Right stick rotate\n\n" +
+                "Mac: Tab tool • C item • Click use • G grab\n" +
+                "Delete remove • WASD move • Q/E rotate • Right-drag look";
+        }
+
+        private static bool ReadButton(InputDevice device, InputFeatureUsage<bool> usage)
+        {
+            return device.isValid && device.TryGetFeatureValue(usage, out bool value) && value;
+        }
+
+        private static float ReadFloat(InputDevice device, InputFeatureUsage<float> usage)
+        {
+            return device.isValid && device.TryGetFeatureValue(usage, out float value) ? value : 0f;
+        }
+
+        private static void SendHaptic(InputDevice device, float amplitude = 0.35f, float duration = 0.06f)
+        {
+            if (device.isValid) device.SendHapticImpulse(0u, amplitude, duration);
+        }
+
+        private static GameObject CreateCube(string objectName, Vector3 position, Vector3 scale, Material material, Transform parent = null)
+        {
+            GameObject cube = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            cube.name = objectName;
+            cube.transform.position = position;
+            cube.transform.localScale = scale;
+            if (parent != null) cube.transform.SetParent(parent, true);
+            cube.GetComponent<Renderer>().material = material;
+            return cube;
+        }
+
+        private static TextMesh CreateText(string objectName, Transform parent, Vector3 localPosition, float characterSize,
+            Color color, TextAnchor anchor, TextAlignment alignment)
+        {
+            var go = new GameObject(objectName);
+            go.transform.SetParent(parent, false);
+            go.transform.localPosition = localPosition;
+            var text = go.AddComponent<TextMesh>();
+            text.characterSize = characterSize;
+            text.fontSize = 48;
+            text.color = color;
+            text.anchor = anchor;
+            text.alignment = alignment;
+            return text;
+        }
+    }
+
+    public sealed class FurnitureMarker : MonoBehaviour
+    {
+        public string Id;
+        public string Kind;
+        public string ColorName;
+        public bool IsTemplate;
+    }
+}

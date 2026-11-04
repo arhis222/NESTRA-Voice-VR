@@ -1,0 +1,42 @@
+# Unity generated folders
+[Ll]ibrary/
+[Tt]emp/
+[Oo]bj/
+[Ll]ogs/
+[Uu]ser[Ss]ettings/
+[Mm]emoryCaptures/
+[Rr]ecordings/
+
+# Local build output
+[Bb]uild/
+[Bb]uilds/
+
+# IDE and operating-system files
+.vs/
+.vscode/
+.idea/
+.DS_Store
+*.csproj
+*.sln
+*.suo
+*.user
+*.userprefs
+*.pidb
+*.booproj
+*.svd
+*.pdb
+*.mdb
+*.opendb
+*.VC.db
+
+# Unity and local tooling caches
+.utmp/
+sysinfo.txt
+
+# Secrets and local environment files
+.env
+.env.*
+!.env.example
+*.keystore
+*.jks
+
