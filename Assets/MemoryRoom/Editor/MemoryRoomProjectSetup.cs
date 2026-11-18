@@ -114,7 +114,12 @@ namespace MemoryRoom.Editor
 
             OculusTouchControllerProfile touch = openXR.GetFeature<OculusTouchControllerProfile>();
             MetaQuestFeature quest = openXR.GetFeature<MetaQuestFeature>();
+            // Quest 3 ships Touch Plus controllers; enable every Quest profile so input binds on any model.
+            MetaQuestTouchPlusControllerProfile touchPlus = openXR.GetFeature<MetaQuestTouchPlusControllerProfile>();
+            MetaQuestTouchProControllerProfile touchPro = openXR.GetFeature<MetaQuestTouchProControllerProfile>();
             if (touch != null) touch.enabled = true;
+            if (touchPlus != null) touchPlus.enabled = true;
+            if (touchPro != null) touchPro.enabled = true;
             if (quest != null) quest.enabled = true;
 
             EditorUtility.SetDirty(perTarget);

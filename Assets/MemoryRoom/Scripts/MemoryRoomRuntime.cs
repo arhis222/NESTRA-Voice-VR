@@ -56,6 +56,12 @@ namespace MemoryRoom
         private float desktopYaw;
         private int noteCounter;
 
+        private readonly List<XRInputSubsystem> inputSubsystems = new();
+        private bool trackingOriginResolved;
+        private float trackingHeightOffset;
+        private float nextTrackingLog;
+        private Transform rayReticle;
+
         private Material roomMaterial;
         private Material accentMaterial;
         private Material previewMaterial;
@@ -246,6 +252,13 @@ namespace MemoryRoom
             rightRay.endWidth = 0.002f;
             rightRay.material = accentMaterial;
             rightRay.useWorldSpace = true;
+
+            GameObject dot = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+            dot.name = "Ray Reticle";
+            Destroy(dot.GetComponent<Collider>());
+            dot.GetComponent<Renderer>().material = accentMaterial;
+            dot.transform.localScale = Vector3.one * 0.03f;
+            rayReticle = dot.transform;
         }
 
         private Transform CreateController(string controllerName, Color color, Vector3 fallbackLocalPosition)
@@ -282,26 +295,71 @@ namespace MemoryRoom
 
         private void UpdateTrackedPoses()
         {
-            bool xrActive = TryApplyPose(XRNode.CenterEye, playerCamera.transform) |
-                            TryApplyPose(XRNode.LeftHand, leftController) |
-                            TryApplyPose(XRNode.RightHand, rightController);
+            EnsureFloorTrackingOrigin();
 
-            if (!xrActive)
-            {
-                UpdateDesktopCamera();
-            }
+            bool head = TryApplyPose(XRNode.CenterEye, playerCamera.transform) ||
+                        TryApplyPose(XRNode.Head, playerCamera.transform);
+            bool left = TryApplyPose(XRNode.LeftHand, leftController);
+            bool right = TryApplyPose(XRNode.RightHand, rightController);
+
+            if (!head) UpdateDesktopCamera();
+
+            // A hand that is not tracked (controller asleep, profile not bound, desktop play)
+            // follows the head so the pointer ray always stays in view instead of freezing in space.
+            if (!right) PlaceHandOnHead(rightController, 1f);
+            if (!left) PlaceHandOnHead(leftController, -1f);
+
+            LogTrackingState(head, left, right);
         }
 
         private bool TryApplyPose(XRNode node, Transform target)
         {
             InputDevice device = InputDevices.GetDeviceAtXRNode(node);
             if (!device.isValid ||
+                (device.TryGetFeatureValue(CommonUsages.isTracked, out bool tracked) && !tracked) ||
                 !device.TryGetFeatureValue(CommonUsages.devicePosition, out Vector3 position) ||
                 !device.TryGetFeatureValue(CommonUsages.deviceRotation, out Quaternion rotation))
                 return false;
-            target.localPosition = position;
+            target.localPosition = position + Vector3.up * trackingHeightOffset;
             target.localRotation = rotation;
             return true;
+        }
+
+        /// <summary>
+        /// Quest starts in a device-relative origin on some runtimes, which puts the user on the
+        /// floor. Request a floor-relative origin and compensate with the eye height if refused.
+        /// </summary>
+        private void EnsureFloorTrackingOrigin()
+        {
+            if (trackingOriginResolved) return;
+            inputSubsystems.Clear();
+            SubsystemManager.GetSubsystems(inputSubsystems);
+            foreach (XRInputSubsystem subsystem in inputSubsystems)
+            {
+                if (!subsystem.running) continue;
+                bool floor = (subsystem.GetSupportedTrackingOriginModes() & TrackingOriginModeFlags.Floor) != 0 &&
+                             subsystem.TrySetTrackingOriginMode(TrackingOriginModeFlags.Floor);
+                trackingHeightOffset = floor || subsystem.GetTrackingOriginMode() == TrackingOriginModeFlags.Floor
+                    ? 0f
+                    : EyeHeight;
+                trackingOriginResolved = true;
+                Debug.Log("NESTRA tracking origin: " + subsystem.GetTrackingOriginMode() + ", height offset " + trackingHeightOffset);
+            }
+        }
+
+        private void LogTrackingState(bool head, bool left, bool right)
+        {
+            if (Time.unscaledTime < nextTrackingLog) return;
+            nextTrackingLog = Time.unscaledTime + 5f;
+            Debug.Log($"NESTRA tracking head={head} left={left} right={right} " +
+                      $"rightPos={rightController.position} camPos={playerCamera.transform.position}");
+        }
+
+        private void PlaceHandOnHead(Transform hand, float side)
+        {
+            Transform head = playerCamera.transform;
+            hand.position = head.position + head.right * (0.22f * side) - head.up * 0.18f + head.forward * 0.35f;
+            hand.rotation = head.rotation;
         }
 
         private void UpdateDesktopCamera()
@@ -312,10 +370,6 @@ namespace MemoryRoom
                 desktopPitch = Mathf.Clamp(desktopPitch - Input.GetAxis("Mouse Y") * 2.5f, -75f, 75f);
             }
             playerCamera.transform.localRotation = Quaternion.Euler(desktopPitch, desktopYaw, 0f);
-            rightController.position = playerCamera.transform.position + playerCamera.transform.right * 0.22f - playerCamera.transform.up * 0.18f + playerCamera.transform.forward * 0.35f;
-            rightController.rotation = playerCamera.transform.rotation;
-            leftController.position = playerCamera.transform.position - playerCamera.transform.right * 0.22f - playerCamera.transform.up * 0.18f + playerCamera.transform.forward * 0.35f;
-            leftController.rotation = playerCamera.transform.rotation;
         }
 
         private void UpdateLocomotion()
@@ -364,9 +418,19 @@ namespace MemoryRoom
         {
             Ray ray = new(rightController.position, rightController.forward);
             Vector3 end = ray.origin + ray.direction * RayLength;
-            if (Physics.Raycast(ray, out RaycastHit hit, RayLength)) end = hit.point;
+            bool didHit = Physics.Raycast(ray, out RaycastHit hit, RayLength);
+            if (didHit) end = hit.point;
             rightRay.SetPosition(0, ray.origin);
             rightRay.SetPosition(1, end);
+            if (rayReticle != null)
+            {
+                rayReticle.gameObject.SetActive(didHit);
+                if (didHit)
+                {
+                    rayReticle.position = end;
+                    rayReticle.localScale = Vector3.one * Mathf.Clamp(hit.distance * 0.012f, 0.02f, 0.08f);
+                }
+            }
 
             if (preview != null && mode == ToolMode.Furniture)
             {
