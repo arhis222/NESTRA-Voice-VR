@@ -10,8 +10,11 @@ It exposes:
 
 from __future__ import annotations
 
+from email import policy
+from email.parser import BytesParser
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -31,7 +34,7 @@ ACTION_SCHEMA = {
     "additionalProperties": False,
     "properties": {
         "assistantMessage": {"type": "string"},
-        "requiresConfirmation": {"type": "boolean"},
+        "responseType": {"type": "string", "enum": ["plan", "clarification"]},
         "actions": {
             "type": "array",
             "maxItems": 12,
@@ -55,7 +58,7 @@ ACTION_SCHEMA = {
             },
         },
     },
-    "required": ["assistantMessage", "requiresConfirmation", "actions"],
+    "required": ["assistantMessage", "responseType", "actions"],
 }
 
 
@@ -63,9 +66,15 @@ SYSTEM_PROMPT = """You are the NESTRA Voice planner for a VR interior-design app
 Convert an English request into a small, safe list of scene actions.
 Use only object IDs and furniture kinds present in the scene unless the user asks to add an item.
 Resolve "this" or an omitted target with gazeTargetId when possible.
-Interpret vague preferences conservatively. For ambiguous choices, explain your assumption in assistantMessage.
+For an ambiguous target ask a short specific question with responseType clarification and empty actions.
+Keep the original request and use supplied conversation turns to interpret follow-up answers.
+A selected object ID in a turn is relevant when the answer points to it. Respect explicitly named targets.
+For each non-add action supply the exact existing targetId. When two objects match a singular request
+and the user has not distinguished one by gaze, description or reply, ask which one.
+For a plan return responseType plan with all requested actions. User-relative directions use playerForward
+and playerPosition. If a request cannot be fulfilled, ask for a supported alternative.
 Never generate code. Never use actions outside the schema.
-All changes are previews, so requiresConfirmation should normally be true.
+Describe the preview in plain English, including the affected furniture.
 Keep objects within room bounds and avoid excessive scale. Use relative movement unless the user gives a clear location.
 For "warmer" or "cozier", prefer warm colors and at most one additional lamp.
 """
@@ -92,13 +101,13 @@ def extract_output_text(response: dict) -> str:
     raise ValueError("The model response did not contain output text")
 
 
-def create_plan(command: str, scene: dict) -> dict:
+def create_plan(command: str, scene: dict, turns: list | None = None) -> dict:
     if not API_KEY:
         raise RuntimeError("OPENAI_API_KEY is not set")
     payload = {
         "model": LLM_MODEL,
         "instructions": SYSTEM_PROMPT,
-        "input": "User request:\n" + command + "\n\nCurrent scene JSON:\n" + json.dumps(scene, ensure_ascii=False),
+        "input": json.dumps({"command": command, "scene": scene, "clarifications": turns or []}, ensure_ascii=False),
         "text": {
             "format": {
                 "type": "json_schema",
@@ -109,25 +118,45 @@ def create_plan(command: str, scene: dict) -> dict:
         },
     }
     response = request_json("https://api.openai.com/v1/responses", payload)
-    return json.loads(extract_output_text(response))
+    plan = json.loads(extract_output_text(response))
+    actions = plan.get("actions")
+    if not isinstance(actions, list) or len(actions) > 12:
+        raise ValueError("Invalid action list")
+    if plan.get("responseType") == "clarification":
+        if actions or not plan.get("assistantMessage", "").strip():
+            raise ValueError("Invalid clarification")
+    elif plan.get("responseType") != "plan" or not actions:
+        raise ValueError("Expected a nonempty plan")
+    else:
+        existing = {item["id"] for item in scene.get("objects", [])}
+        # Bind simple deictic requests to the ID captured during speech.
+        # Each clause in a multi-object request may have a different target.
+        pointing = bool(re.fullmatch(
+            r"(?:please )?(?:make|move|rotate|scale|recolor|remove|delete) (?:this(?: one)?|it|that(?: one)?)(?: (?:blue|red|green|bigger|smaller|closer|left|right))?[.!?]?",
+            command.strip(), re.I))
+        selected = scene.get("gazeTargetId")
+        if turns and re.fullmatch(r"(?:this|that)(?: one)?[.!?]?", turns[-1]["answer"].strip(), re.I):
+            selected = turns[-1].get("selectedId")
+            if re.fullmatch(r"(?:please )?(?:move|rotate|remove|delete|recolor|scale) the (?:lamp|chair|table|sofa)[.!?]?", command.strip(), re.I):
+                pointing = True
+        if pointing and (selected not in existing or any(a["type"] == "add" or a["targetId"] != selected for a in actions)):
+            return {"responseType": "clarification", "assistantMessage": "Which item? Look at it and say this one.", "actions": []}
+        for action in actions:
+            if action["type"] != "add" and action["targetId"] not in existing:
+                return {"responseType": "clarification", "assistantMessage": "Which item should I change? Look at it and say this one.", "actions": []}
+    return plan
 
 
 def split_multipart(content_type: str, body: bytes) -> tuple[bytes, str]:
-    marker = "boundary="
-    if marker not in content_type:
-        raise ValueError("Missing multipart boundary")
-    boundary = content_type.split(marker, 1)[1].strip().strip('"').encode()
-    for part in body.split(b"--" + boundary):
-        if b"Content-Disposition:" not in part or b'name="file"' not in part:
-            continue
-        header, separator, data = part.partition(b"\r\n\r\n")
-        if not separator:
-            continue
-        filename = "command.wav"
-        if b'filename="' in header:
-            filename = header.split(b'filename="', 1)[1].split(b'"', 1)[0].decode("utf-8", "replace")
-        return data.rstrip(b"\r\n"), filename
-    raise ValueError("No file field found")
+    headers = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("ascii")
+    message = BytesParser(policy=policy.default).parsebytes(headers + body)
+    if message.get_content_type() == "multipart/form-data" and message.is_multipart():
+        for part in message.iter_parts():
+            if part.get_param("name", header="content-disposition") == "file":
+                audio = part.get_payload(decode=True)
+                if audio:
+                    return audio, "command.wav"
+    raise ValueError("Expected a nonempty audio file field")
 
 
 def transcribe(audio: bytes, filename: str) -> str:
@@ -197,7 +226,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not command:
                     self.send_json(400, {"error": "command is required"})
                     return
-                self.send_json(200, create_plan(command, payload.get("scene", {})))
+                self.send_json(200, create_plan(command, payload.get("scene", {}), payload.get("turns", [])))
                 return
             if self.path == "/transcribe":
                 audio, filename = split_multipart(self.headers.get("Content-Type", ""), body)
@@ -215,7 +244,7 @@ def self_test() -> None:
     assert ACTION_SCHEMA["properties"]["actions"]["maxItems"] == 12
     sample = {
         "assistantMessage": "Preview ready.",
-        "requiresConfirmation": True,
+        "responseType": "plan",
         "actions": [{
             "type": "recolor", "targetId": "sofa-1", "targetKind": "sofa", "furnitureType": "",
             "color": "blue", "scaleFactor": 1.0, "positionMode": "", "x": 0.0, "z": 0.0,

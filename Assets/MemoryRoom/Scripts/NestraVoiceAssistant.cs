@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.RegularExpressions;
 using UnityEngine;
 using UnityEngine.Networking;
 using UnityEngine.XR;
@@ -40,6 +41,8 @@ namespace MemoryRoom
     public sealed class NestraSceneSnapshot
     {
         public string gazeTargetId;
+        public NestraVector3 playerPosition;
+        public NestraVector3 playerForward;
         public List<NestraSceneObject> objects = new();
         public float roomWidth = 8f;
         public float roomDepth = 8f;
@@ -65,8 +68,22 @@ namespace MemoryRoom
     public sealed class NestraActionPlan
     {
         public string assistantMessage;
-        public bool requiresConfirmation = true;
+        public string responseType = "plan";
         public List<NestraAction> actions = new();
+    }
+
+    [Serializable]
+    internal sealed class NestraTurn
+    {
+        public string question;
+        public string answer;
+        public string selectedId;
+    }
+
+    [Serializable]
+    internal sealed class NestraHealth
+    {
+        public bool llmConfigured;
     }
 
     [Serializable]
@@ -74,6 +91,7 @@ namespace MemoryRoom
     {
         public string command;
         public NestraSceneSnapshot scene;
+        public List<NestraTurn> turns = new();
     }
 
     [Serializable]
@@ -129,6 +147,11 @@ namespace MemoryRoom
         private NestraSceneSnapshot pendingAfter;
         private NestraSceneSnapshot undoSnapshot;
 
+        private NestraSceneSnapshot recordingScene;
+        private NestraPlanRequest conversation;
+        private string question;
+        private bool HasQuestion => !string.IsNullOrEmpty(question);
+
         private bool HasPending => pendingBefore != null && pendingAfter != null;
 
         private void Start()
@@ -153,9 +176,9 @@ namespace MemoryRoom
                 ToggleRecording();
             if (confirmButton && !previousConfirmButton && HasPending)
                 ConfirmPreview();
-            if (cancelButton && !previousCancelButton && HasPending)
-                CancelPreview();
-            if (Input.GetKeyDown(KeyCode.U))
+            if (cancelButton && !previousCancelButton && (HasPending || HasQuestion))
+                CancelInteraction();
+            if (!requestInFlight && !recording && Input.GetKeyDown(KeyCode.U))
                 UndoLastChange();
 
             previousVoiceButton = voiceButton;
@@ -188,10 +211,12 @@ namespace MemoryRoom
             GUILayout.EndHorizontal();
 
             GUILayout.BeginHorizontal();
+            GUI.enabled = !requestInFlight;
             if (GUILayout.Button(recording ? "Stop recording" : "Record voice", GUILayout.Width(150f))) ToggleRecording();
             GUI.enabled = HasPending;
             if (GUILayout.Button("Confirm", GUILayout.Width(105f))) ConfirmPreview();
-            if (GUILayout.Button("Cancel", GUILayout.Width(105f))) CancelPreview();
+            GUI.enabled = HasPending || HasQuestion;
+            if (GUILayout.Button("Cancel", GUILayout.Width(105f))) CancelInteraction();
             GUI.enabled = undoSnapshot != null;
             if (GUILayout.Button("Undo", GUILayout.Width(105f))) UndoLastChange();
             GUI.enabled = true;
@@ -202,70 +227,104 @@ namespace MemoryRoom
             GUILayout.EndArea();
         }
 
-        public void SubmitCommand(string command)
+        public void SubmitCommand(string command) => SubmitCommand(command, CaptureScene());
+
+        private void SubmitCommand(string command, NestraSceneSnapshot context)
         {
             if (requestInFlight || string.IsNullOrWhiteSpace(command)) return;
-            string normalized = command.Trim().ToLowerInvariant();
+            string normalized = command.Trim().TrimEnd('.', '?', '!').ToLowerInvariant();
             lastTranscript = command.Trim();
 
-            if (normalized is "confirm" or "yes" or "apply it")
+            if (normalized is "cancel" or "no" or "discard it")
+            {
+                CancelInteraction();
+                return;
+            }
+            if (!HasQuestion && (normalized is "confirm" or "yes" or "apply it"))
             {
                 ConfirmPreview();
                 return;
             }
-            if (normalized is "cancel" or "no" or "discard it")
+            if (normalized is "undo" or "undo it" or "undo that")
             {
-                CancelPreview();
-                return;
-            }
-            if (normalized.Contains("undo"))
-            {
+                ClearConversation();
                 UndoLastChange();
                 return;
             }
+            if (HasPending)
+            {
+                status = "Confirm or cancel the current preview first.";
+                return;
+            }
 
-            StartCoroutine(RequestPlan(command.Trim()));
+            if (HasQuestion)
+            {
+                conversation.turns.Add(new NestraTurn {
+                    question = question, answer = command.Trim(), selectedId = context.gazeTargetId
+                });
+                question = null;
+            }
+            else conversation = new NestraPlanRequest { command = command.Trim(), scene = context };
+            StartCoroutine(RequestPlan(conversation));
         }
 
-        private IEnumerator RequestPlan(string command)
+        private void ClearConversation()
+        {
+            conversation = null;
+            question = null;
+        }
+
+        private void CancelInteraction()
+        {
+            if (requestInFlight) return;
+            ClearConversation();
+            if (HasPending) CancelPreview();
+            else status = "Request cancelled.";
+        }
+
+        private IEnumerator RequestPlan(NestraPlanRequest payload)
         {
             requestInFlight = true;
             status = "Understanding the request…";
-
-            if (serverAvailable)
+            NestraActionPlan plan = null;
+            string firstQuestion = LocalEnglishPlanner.ObviousAmbiguity(payload);
+            if (firstQuestion != null)
+                plan = LocalEnglishPlanner.Ask(firstQuestion);
+            else if (serverAvailable)
             {
-                var requestPayload = new NestraPlanRequest { command = command, scene = CaptureScene() };
-                byte[] body = Encoding.UTF8.GetBytes(JsonUtility.ToJson(requestPayload));
+                byte[] body = Encoding.UTF8.GetBytes(JsonUtility.ToJson(payload));
                 using UnityWebRequest request = new(serverUrl.TrimEnd('/') + "/plan", "POST")
                 {
                     uploadHandler = new UploadHandlerRaw(body),
                     downloadHandler = new DownloadHandlerBuffer(),
-                    timeout = 25,
+                    timeout = 55
                 };
                 request.SetRequestHeader("Content-Type", "application/json");
                 yield return request.SendWebRequest();
-
                 if (request.result == UnityWebRequest.Result.Success)
                 {
-                    NestraActionPlan plan = JsonUtility.FromJson<NestraActionPlan>(request.downloadHandler.text);
-                    if (plan != null && plan.actions != null && plan.actions.Count > 0)
-                    {
-                        ApplyPreview(plan);
-                        requestInFlight = false;
-                        yield break;
-                    }
+                    try { plan = JsonUtility.FromJson<NestraActionPlan>(request.downloadHandler.text); }
+                    catch (ArgumentException) { status = "Invalid bridge response."; }
                 }
-
-                serverAvailable = false;
-                status = "Bridge unavailable. Using the offline English command parser.";
+                else if (request.result == UnityWebRequest.Result.ConnectionError) serverAvailable = false;
             }
 
-            NestraActionPlan fallback = LocalEnglishPlanner.CreatePlan(command, CaptureScene());
-            if (fallback.actions.Count == 0)
-                status = fallback.assistantMessage;
-            else
-                ApplyPreview(fallback);
+            plan ??= LocalEnglishPlanner.CreatePlan(payload);
             requestInFlight = false;
+            if (plan.responseType == "clarification")
+            {
+                question = string.IsNullOrWhiteSpace(plan.assistantMessage)
+                    ? "Which item? Look at it and say this one." : plan.assistantMessage;
+                status = question;
+                yield break;
+            }
+            ClearConversation();
+            if (plan.actions == null || plan.actions.Count == 0)
+            {
+                status = plan.assistantMessage ?? "No supported action.";
+                yield break;
+            }
+            ApplyPreview(plan);
         }
 
         private void ToggleRecording()
@@ -290,6 +349,7 @@ namespace MemoryRoom
                 return;
             }
 
+            recordingScene = CaptureScene();
             recordingClip = Microphone.Start(null, false, MaxRecordingSeconds, SampleRate);
             recording = recordingClip != null;
             status = recording ? "Listening… Press Y again when you finish." : "Could not start the microphone.";
@@ -298,35 +358,41 @@ namespace MemoryRoom
         private void StopRecordingAndTranscribe()
         {
             if (!recording || recordingClip == null) return;
-            int samplePosition = Mathf.Max(1, Microphone.GetPosition(null));
+            int samplePosition = Microphone.GetPosition(null);
+            if (samplePosition <= 0 && !Microphone.IsRecording(null)) samplePosition = recordingClip.samples;
             Microphone.End(null);
             recording = false;
             byte[] wav = WavEncoder.Encode(recordingClip, samplePosition);
             Destroy(recordingClip);
             recordingClip = null;
 
-            if (!serverAvailable)
-            {
-                status = "Voice transcription needs the bridge. Start it on the Mac or type a command.";
-                return;
-            }
-            StartCoroutine(Transcribe(wav));
+            StartCoroutine(Transcribe(wav, recordingScene));
         }
 
-        private IEnumerator Transcribe(byte[] wav)
+        private IEnumerator Transcribe(byte[] wav, NestraSceneSnapshot context)
         {
             requestInFlight = true;
+            if (!serverAvailable)
+            {
+                yield return CheckServer();
+                if (!serverAvailable)
+                {
+                    requestInFlight = false;
+                    status = "Speech needs a configured bridge. Reconnect and try again, or type the command.";
+                    yield break;
+                }
+            }
             status = "Transcribing English speech…";
             WWWForm form = new();
             form.AddBinaryData("file", wav, "nestra-command.wav", "audio/wav");
             using UnityWebRequest request = UnityWebRequest.Post(serverUrl.TrimEnd('/') + "/transcribe", form);
-            request.timeout = 35;
+            request.timeout = 70;
             yield return request.SendWebRequest();
             requestInFlight = false;
 
             if (request.result != UnityWebRequest.Result.Success)
             {
-                serverAvailable = false;
+                if (request.result == UnityWebRequest.Result.ConnectionError) serverAvailable = false;
                 status = "Transcription failed. Check the bridge and network connection.";
                 yield break;
             }
@@ -338,7 +404,7 @@ namespace MemoryRoom
                 yield break;
             }
             typedCommand = response.text;
-            SubmitCommand(response.text);
+            SubmitCommand(response.text, context);
         }
 
         private IEnumerator CheckServer()
@@ -347,7 +413,12 @@ namespace MemoryRoom
             using UnityWebRequest request = UnityWebRequest.Get(serverUrl.TrimEnd('/') + "/health");
             request.timeout = 3;
             yield return request.SendWebRequest();
-            serverAvailable = request.result == UnityWebRequest.Result.Success;
+            serverAvailable = false;
+            if (request.result == UnityWebRequest.Result.Success)
+            {
+                try { serverAvailable = JsonUtility.FromJson<NestraHealth>(request.downloadHandler.text)?.llmConfigured == true; }
+                catch (ArgumentException) { serverAvailable = false; }
+            }
             status = serverAvailable
                 ? "Bridge connected. Press Y to speak or type an English request."
                 : "Offline parser ready. Start the bridge to enable speech and LLM planning.";
@@ -365,6 +436,12 @@ namespace MemoryRoom
         private void ApplyPreview(NestraActionPlan plan)
         {
             if (HasPending) CancelPreview();
+            if (plan.actions.Count > 12 || plan.actions.Any(action => action == null ||
+                (action.type != "add" && FindTarget(action) == null)))
+            {
+                status = "The target is no longer available. Please select it again.";
+                return;
+            }
             pendingBefore = CaptureScene();
 
             foreach (NestraAction action in plan.actions.Take(12))
@@ -377,7 +454,7 @@ namespace MemoryRoom
                 ? "Preview ready. Pull the left trigger to confirm or squeeze the left grip to cancel."
                 : plan.assistantMessage + "  Confirm with the left trigger or cancel with the left grip.";
 
-            if (!plan.requiresConfirmation) ConfirmPreview();
+
         }
 
         private void ConfirmPreview()
@@ -504,27 +581,18 @@ namespace MemoryRoom
 
         private FurnitureMarker FindTarget(NestraAction action)
         {
-            FurnitureMarker[] furniture = ActiveFurniture();
-            if (!string.IsNullOrWhiteSpace(action.targetId))
-            {
-                FurnitureMarker byId = furniture.FirstOrDefault(item => item.Id == action.targetId);
-                if (byId != null) return byId;
-            }
-
-            string kind = NormalizeKind(action.targetKind, "");
-            if (!string.IsNullOrWhiteSpace(kind))
-            {
-                FurnitureMarker byKind = furniture.FirstOrDefault(item => item.Kind == kind);
-                if (byKind != null) return byKind;
-            }
-
-            string gazeId = GetGazeTargetId();
-            return furniture.FirstOrDefault(item => item.Id == gazeId) ?? furniture.FirstOrDefault();
+            if (string.IsNullOrEmpty(action.targetId)) return null;
+            return ActiveFurniture().FirstOrDefault(item => item.Id == action.targetId);
         }
 
         public NestraSceneSnapshot CaptureScene()
         {
-            var snapshot = new NestraSceneSnapshot { gazeTargetId = GetGazeTargetId() };
+            Camera camera = FindAnyObjectByType<Camera>();
+            var snapshot = new NestraSceneSnapshot {
+                gazeTargetId = GetGazeTargetId(),
+                playerPosition = NestraVector3.From(camera != null ? camera.transform.position : Vector3.zero),
+                playerForward = NestraVector3.From(camera != null ? camera.transform.forward : Vector3.forward)
+            };
             foreach (FurnitureMarker marker in ActiveFurniture())
             {
                 snapshot.objects.Add(new NestraSceneObject
@@ -632,7 +700,11 @@ namespace MemoryRoom
         private void TintFurnitureForPreview()
         {
             Color tint = new(0.20f, 0.92f, 0.55f);
-            foreach (FurnitureMarker marker in ActiveFurniture())
+            foreach (FurnitureMarker marker in ActiveFurniture().Where(item => {
+                var before = pendingBefore.objects.Find(o => o.id == item.Id);
+                var after = pendingAfter.objects.Find(o => o.id == item.Id);
+                return before == null || JsonUtility.ToJson(before) != JsonUtility.ToJson(after);
+            }))
                 foreach (Renderer renderer in marker.GetComponentsInChildren<Renderer>())
                     renderer.material = MakeMaterial(Color.Lerp(renderer.material.color, tint, 0.38f), "Preview Material");
         }
@@ -699,7 +771,7 @@ namespace MemoryRoom
         private void UpdateStatusBoard()
         {
             if (statusBoard == null) return;
-            string mode = recording ? "LISTENING" : requestInFlight ? "THINKING" : HasPending ? "PREVIEW" : "READY";
+            string mode = recording ? "LISTENING" : requestInFlight ? "THINKING" : HasPending ? "PREVIEW" : HasQuestion ? "QUESTION" : "READY";
             statusBoard.text = $"NESTRA VOICE  |  {mode}\n{TrimForBoard(status, 92)}\nY speak  •  Left trigger confirm  •  Left grip cancel";
         }
 
@@ -776,73 +848,108 @@ namespace MemoryRoom
         private static readonly string[] Kinds = { "sofa", "couch", "table", "desk", "chair", "seat", "lamp", "light" };
         private static readonly string[] Colors = { "blue", "navy", "red", "orange", "yellow", "green", "white", "black", "grey", "gray", "beige", "brown", "pink", "purple" };
 
-        public static NestraActionPlan CreatePlan(string command, NestraSceneSnapshot scene)
+        private static bool Has(string text, string word) =>
+            Regex.IsMatch(text, @"\b" + Regex.Escape(word) + (Kinds.Contains(word) ? @"s?\b" : @"\b"), RegexOptions.IgnoreCase);
+
+        internal static NestraActionPlan Ask(string message) =>
+            new() { responseType = "clarification", assistantMessage = message };
+
+        internal static string ObviousAmbiguity(NestraPlanRequest request)
         {
-            string text = command.ToLowerInvariant();
-            var plan = new NestraActionPlan { requiresConfirmation = true };
-            string targetKind = Detect(text, Kinds);
-            targetKind = NormalizeKind(targetKind);
-            string color = Detect(text, Colors);
-            NestraSceneObject target = scene.objects.FirstOrDefault(item => item.id == scene.gazeTargetId)
-                                       ?? scene.objects.FirstOrDefault(item => item.kind == targetKind)
-                                       ?? scene.objects.FirstOrDefault();
-
-            float size = text.Contains("bigger") || text.Contains("larger") || text.Contains("wider") ? 1.2f
-                : text.Contains("smaller") || text.Contains("narrower") ? 0.82f : 1f;
-
-            if (text.Contains("warmer") || text.Contains("cozier") || text.Contains("cosier"))
-            {
-                NestraSceneObject sofa = scene.objects.FirstOrDefault(item => item.kind == "sofa");
-                if (sofa != null) plan.actions.Add(new NestraAction { type = "recolor", targetId = sofa.id, color = "orange" });
-                plan.actions.Add(new NestraAction { type = "add", furnitureType = "lamp", color = "yellow", quantity = 1, x = 2.7f, z = 2.5f });
-                plan.assistantMessage = "I prepared a warmer layout with a warmer sofa tone and an additional lamp.";
-                return plan;
-            }
-
-            if (text.Contains("add") || text.Contains("place"))
-            {
-                int quantity = text.Contains("two") || text.Contains("2") ? 2 : 1;
-                plan.actions.Add(new NestraAction { type = "add", furnitureType = string.IsNullOrWhiteSpace(targetKind) ? "chair" : targetKind, color = color, quantity = quantity, scaleFactor = size });
-            }
-            else if (text.Contains("remove") || text.Contains("delete"))
-            {
-                plan.actions.Add(new NestraAction { type = "remove", targetId = target?.id, targetKind = targetKind });
-            }
-            else if (text.Contains("replace") || text.Contains("change") || text.Contains("swap"))
-            {
-                plan.actions.Add(new NestraAction
-                {
-                    type = "replace",
-                    targetId = target?.id,
-                    targetKind = targetKind,
-                    furnitureType = string.IsNullOrWhiteSpace(targetKind) ? target?.kind : targetKind,
-                    color = color,
-                    scaleFactor = size,
-                });
-            }
-            else
-            {
-                if (!string.IsNullOrWhiteSpace(color) && target != null)
-                    plan.actions.Add(new NestraAction { type = "recolor", targetId = target.id, color = color });
-                if (Mathf.Abs(size - 1f) > 0.01f && target != null)
-                    plan.actions.Add(new NestraAction { type = "scale", targetId = target.id, scaleFactor = size });
-                if (text.Contains("rotate") && target != null)
-                    plan.actions.Add(new NestraAction { type = "rotate", targetId = target.id, rotationY = text.Contains("left") ? -45f : 45f });
-                if ((text.Contains("move") || text.Contains("closer")) && target != null)
-                    plan.actions.Add(new NestraAction { type = "move", targetId = target.id, positionMode = "relative", z = text.Contains("closer") ? -0.45f : 0.45f });
-            }
-
-            if (plan.actions.Count == 0)
-            {
-                plan.assistantMessage = "I could not map that request to a safe action. Try: “Replace the sofa with a bigger blue model.”";
-                return plan;
-            }
-
-            plan.assistantMessage = "I created a reversible preview from your request.";
-            return plan;
+            if (request.turns.Count > 0) return null;
+            string text = request.command.Trim().TrimEnd('.', '?', '!').ToLowerInvariant();
+            // Leave descriptive phrases and compound requests to the planner.
+            Match match = Regex.Match(text,
+                @"^(?:please\s+)?(?:move|rotate|remove|delete|recolor|scale|replace|change|make)\s+(?:the\s+)?(sofa|couch|table|desk|chair|seat|lamp|light)(?:\s+(?:closer|left|right|blue|red|bigger|smaller))?$");
+            if (!match.Success) return null;
+            string kind = NormalizeKind(match.Groups[1].Value);
+            var matches = request.scene.objects.Where(o => o.kind == kind).ToList();
+            if (matches.Count < 2 || matches.Any(o => o.id == request.scene.gazeTargetId)) return null;
+            return $"Which {kind}? Look at it and say this one.";
         }
 
-        private static string Detect(string text, IEnumerable<string> candidates) => candidates.FirstOrDefault(text.Contains) ?? "";
+        internal static NestraActionPlan CreatePlan(NestraPlanRequest request)
+        {
+            var result = new NestraActionPlan();
+            var scene = request.scene;
+            NestraTurn turn = request.turns.LastOrDefault();
+            string selectedId = turn == null ? scene.gazeTargetId : turn.selectedId;
+            var selected = scene.objects.Find(o => o.id == selectedId);
+            if (turn != null && (selected == null ||
+                !Regex.IsMatch(turn.answer.Trim(), @"^(this( one)?|that( one)?|it)[.!?]?$", RegexOptions.IgnoreCase)))
+                return Ask("Offline: look at the item and say this one, or cancel.");
+
+            foreach (string clause in Regex.Split(request.command.ToLowerInvariant(), @"\s*(?:,\s*(?:and\s+)?|\band then\b|\band\b(?=\s*(?:add|place|remove|delete|move|rotate|replace|change|make|scale|recolor)\b))\s*"))
+            {
+                string kind = NormalizeKind(Kinds.FirstOrDefault(k => Has(clause, k)) ?? "");
+                string color = Colors.FirstOrDefault(c => Has(clause, c)) ?? "";
+                float size = Regex.IsMatch(clause, @"\b(bigger|larger|wider)\b") ? 1.2f
+                    : Regex.IsMatch(clause, @"\b(smaller|narrower)\b") ? 0.82f : 1f;
+                if (Regex.IsMatch(clause, @"\b(warmer|cozier|cosier)\b"))
+                {
+                    var sofa = scene.objects.FirstOrDefault(o => o.kind == "sofa");
+                    if (sofa != null) result.actions.Add(new NestraAction { type = "recolor", targetId = sofa.id, color = "orange" });
+                    result.actions.Add(new NestraAction { type = "add", furnitureType = "lamp", color = "yellow", x = 2.7f, z = 2.5f });
+                    continue;
+                }
+                if (Has(clause, "add") || Has(clause, "place"))
+                {
+                    if (kind == "") return Unsupported();
+                    result.actions.Add(new NestraAction { type = "add", furnitureType = kind, color = color,
+                        quantity = Has(clause, "two") || Has(clause, "2") ? 2 : 1, scaleFactor = size });
+                    continue;
+                }
+                bool replace = Regex.IsMatch(clause, @"\b(replace|swap|change)\b");
+                string replacement = kind;
+                if (replace)
+                {
+                    string[] parts = Regex.Split(clause, @"\b(?:with|into|to)\b", RegexOptions.IgnoreCase);
+                    kind = NormalizeKind(Kinds.FirstOrDefault(k => Has(parts[0], k)) ?? "");
+                    replacement = parts.Length > 1 ? NormalizeKind(Kinds.FirstOrDefault(k => Has(parts[1], k)) ?? kind) : kind;
+                }
+                var matches = scene.objects.Where(o => o.kind == kind).ToList();
+                var target = selected != null && (kind == "" || selected.kind == kind) ? selected
+                    : matches.Count == 1 ? matches[0] : null;
+                if (target == null)
+                {
+                    if (kind != "" && matches.Count == 0)
+                        return new NestraActionPlan { assistantMessage = $"There is no {kind} in the room." };
+                    return Ask($"Which {(kind == "" ? "item" : kind)}? Look at it and say this one.");
+                }
+                int previousCount = result.actions.Count;
+                if (Has(clause, "remove") || Has(clause, "delete"))
+                    result.actions.Add(new NestraAction { type = "remove", targetId = target.id });
+                else if (replace)
+                    result.actions.Add(new NestraAction { type = "replace", targetId = target.id,
+                        furnitureType = replacement == "" ? target.kind : replacement, color = color, scaleFactor = size });
+                else
+                {
+                    if (color != "") result.actions.Add(new NestraAction { type = "recolor", targetId = target.id, color = color });
+                    if (size != 1f) result.actions.Add(new NestraAction { type = "scale", targetId = target.id, scaleFactor = size });
+                    if (Has(clause, "rotate")) result.actions.Add(new NestraAction {
+                        type = "rotate", targetId = target.id, rotationY = target.rotationY + (Has(clause, "left") ? -45f : 45f) });
+                    if (Has(clause, "move") || Has(clause, "closer"))
+                    {
+                        Vector3 direction = scene.playerForward.ToVector3();
+                        direction.y = 0;
+                        direction.Normalize();
+                        if (Has(clause, "closer")) direction = Vector3.ProjectOnPlane(
+                            scene.playerPosition.ToVector3() - target.position.ToVector3(), Vector3.up).normalized;
+                        else if (Has(clause, "right")) direction = Vector3.Cross(Vector3.up, direction);
+                        else if (Has(clause, "left")) direction = Vector3.Cross(direction, Vector3.up);
+                        else if (!Has(clause, "forward") && !Regex.IsMatch(clause.Trim(), @"^move (the |this )?(lamp|chair|sofa|table|item|one|it)$")) return Unsupported();
+                        result.actions.Add(new NestraAction { type = "move", targetId = target.id,
+                            positionMode = "relative", x = direction.x * 0.45f, z = direction.z * 0.45f });
+                    }
+                }
+                if (result.actions.Count == previousCount) return Unsupported();
+            }
+            result.assistantMessage = $"Offline preview: {result.actions.Count} proposed action(s).";
+            return result;
+        }
+
+        private static NestraActionPlan Unsupported() =>
+            new() { assistantMessage = "Offline: try a simple command such as make this blue or add two lamps." };
 
         private static string NormalizeKind(string value)
         {
