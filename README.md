@@ -26,6 +26,8 @@ The API key stays on the Mac and is never stored in the Quest APK.
 - Scene-aware LLM planning with gaze target context.
 - Safe actions: add, replace, remove, recolor, move, rotate, and scale.
 - Multi-object actions in a single request.
+- Relative placement: next to, near, between, in front of, and face (the app computes a free position).
+- Atmosphere: warm, cool, dim, bright, and neutral lighting; lamps emit real light.
 - Room-bound and basic collision validation.
 - Green preview before execution.
 - Confirm, cancel, and undo.
@@ -60,6 +62,8 @@ Desktop controls:
 
 Quest controls:
 
+- Left stick click: show or hide the controls panel.
+- Right stick click: switch the pointer between head gaze and the right hand.
 - Left `Y`: start or stop voice recording.
 - Left trigger: confirm the LLM preview.
 - Left grip: cancel the LLM preview.

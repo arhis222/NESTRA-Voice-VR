@@ -46,6 +46,8 @@ namespace MemoryRoom
         public List<NestraSceneObject> objects = new();
         public float roomWidth = 8f;
         public float roomDepth = 8f;
+        public string lightPreset = "neutral";
+        public float lightIntensity = 1f;
     }
 
     [Serializable]
@@ -62,6 +64,11 @@ namespace MemoryRoom
         public float z;
         public float rotationY;
         public int quantity = 1;
+        public string relation;
+        public string referenceId;
+        public string referenceId2;
+        public string lightPreset;
+        public float lightIntensity = 1f;
     }
 
     [Serializable]
@@ -142,7 +149,6 @@ namespace MemoryRoom
         private bool previousVoiceButton;
         private bool previousConfirmButton;
         private bool previousCancelButton;
-        private TextMesh statusBoard;
         private NestraSceneSnapshot pendingBefore;
         private NestraSceneSnapshot pendingAfter;
         private NestraSceneSnapshot undoSnapshot;
@@ -158,7 +164,7 @@ namespace MemoryRoom
         {
             serverUrl = PlayerPrefs.GetString("NestraServerUrl", "http://127.0.0.1:8787");
             EnsureDemoFurniture();
-            BuildStatusBoard();
+            ApplyLighting("neutral", 1f);
             StartCoroutine(RequestMicrophonePermission());
             StartCoroutine(CheckServer());
         }
@@ -184,7 +190,6 @@ namespace MemoryRoom
             previousVoiceButton = voiceButton;
             previousConfirmButton = confirmButton;
             previousCancelButton = cancelButton;
-            UpdateStatusBoard();
         }
 
         private void OnGUI()
@@ -529,7 +534,9 @@ namespace MemoryRoom
                 case "move":
                     if (target == null) return;
                     Vector3 position = target.transform.position;
-                    if (string.Equals(action.positionMode, "absolute", StringComparison.OrdinalIgnoreCase))
+                    if (TryResolveRelation(action, target, GetFootprintRadius(target.gameObject), out Vector3 relatedPosition))
+                        position = relatedPosition;
+                    else if (string.Equals(action.positionMode, "absolute", StringComparison.OrdinalIgnoreCase))
                         position = new Vector3(action.x, 0f, action.z);
                     else
                         position += new Vector3(action.x, 0f, action.z);
@@ -537,8 +544,22 @@ namespace MemoryRoom
                     break;
 
                 case "rotate":
-                    if (target != null)
+                    if (target == null) break;
+                    FurnitureMarker lookAt = FindById(action.referenceId);
+                    if (lookAt != null && lookAt != target)
+                    {
+                        Vector3 toward = lookAt.transform.position - target.transform.position;
+                        toward.y = 0f;
+                        if (toward.sqrMagnitude > 0.0001f)
+                            target.transform.rotation = FaceRotation(target.Kind, toward);
+                    }
+                    else
                         target.transform.rotation = Quaternion.Euler(0f, action.rotationY, 0f);
+                    break;
+
+                case "lighting":
+                    ApplyLighting(string.IsNullOrWhiteSpace(action.lightPreset) ? lightPreset : action.lightPreset,
+                        action.lightIntensity <= 0.01f ? 1f : action.lightIntensity);
                     break;
 
                 case "scale":
@@ -569,7 +590,9 @@ namespace MemoryRoom
                         string newKind = NormalizeKind(action.furnitureType, "chair");
                         GameObject added = CreateFurniture(newKind, NormalizeColor(action.color, "default"), Guid.NewGuid().ToString("N"));
                         Vector3 requested = new(action.x + i * 0.65f, 0f, action.z);
-                        if (Mathf.Abs(requested.x) < 0.01f && Mathf.Abs(requested.z) < 0.01f)
+                        if (TryResolveRelation(action, added.GetComponent<FurnitureMarker>(), GetFootprintRadius(added) + i * 0.7f, out Vector3 relatedSpot))
+                            requested = relatedSpot;
+                        else if (Mathf.Abs(requested.x) < 0.01f && Mathf.Abs(requested.z) < 0.01f)
                             requested = FindOpenPosition(i);
                         added.transform.position = ClampPosition(requested);
                         added.transform.rotation = Quaternion.Euler(0f, action.rotationY, 0f);
@@ -577,6 +600,141 @@ namespace MemoryRoom
                     }
                     break;
             }
+        }
+
+        private FurnitureMarker FindById(string id) =>
+            string.IsNullOrEmpty(id) ? null : ActiveFurniture().FirstOrDefault(item => item.Id == id);
+
+        /// <summary>Half the longer horizontal side of an object, used for spacing.</summary>
+        private static float GetFootprintRadius(GameObject root)
+        {
+            Bounds bounds = GetBounds(root);
+            return Mathf.Max(0.25f, Mathf.Max(bounds.extents.x, bounds.extents.z));
+        }
+
+        /// <summary>
+        /// Converts a semantic relation (near, next_to, in_front_of, between) into a free floor position.
+        /// The model names the objects; the application chooses the coordinates and checks collisions.
+        /// </summary>
+        private bool TryResolveRelation(NestraAction action, FurnitureMarker mover, float selfRadius, out Vector3 position)
+        {
+            position = Vector3.zero;
+            string relation = (action.relation ?? string.Empty).Trim().ToLowerInvariant();
+            if (relation == string.Empty || relation == "face") return false;
+            FurnitureMarker reference = FindById(action.referenceId);
+            if (reference == null) return false;
+
+            Vector3 center = reference.transform.position;
+            if (relation == "between")
+            {
+                FurnitureMarker second = FindById(action.referenceId2);
+                if (second == null) return false;
+                position = FindFreeSpot((center + second.transform.position) * 0.5f, 0f, selfRadius, mover, null);
+                return true;
+            }
+
+            float gap = GetFootprintRadius(reference.gameObject) + selfRadius + 0.12f;
+            Camera camera = FindAnyObjectByType<Camera>();
+            Vector3 preferred = camera != null ? camera.transform.position - center : Vector3.back;
+            preferred.y = 0f;
+            if (relation == "in_front_of")
+                preferred = reference.transform.forward * (reference.Kind == "sofa" ? -1f : 1f);
+            if (preferred.sqrMagnitude < 0.01f) preferred = Vector3.back;
+            position = FindFreeSpot(center, gap, selfRadius, mover, preferred.normalized);
+            return true;
+        }
+
+        private Vector3 FindFreeSpot(Vector3 center, float distance, float selfRadius, FurnitureMarker ignore, Vector3? preferred)
+        {
+            Vector3 best = ClampPosition(center);
+            if (distance <= 0.001f && !IsBlocked(best, selfRadius, ignore)) return best;
+            Vector3 baseDirection = preferred ?? Vector3.right;
+            for (float extra = 0f; extra <= 1.2f; extra += 0.3f)
+            {
+                for (int step = 0; step < 12; step++)
+                {
+                    float angle = (step % 2 == 0 ? 1 : -1) * Mathf.CeilToInt(step / 2f) * 30f;
+                    Vector3 candidate = ClampPosition(center + Quaternion.Euler(0f, angle, 0f) * baseDirection * (distance + extra));
+                    if (!IsBlocked(candidate, selfRadius, ignore)) return candidate;
+                }
+            }
+            return ClampPosition(center + baseDirection * (distance + 0.3f));
+        }
+
+        private bool IsBlocked(Vector3 point, float radius, FurnitureMarker ignore)
+        {
+            foreach (FurnitureMarker other in ActiveFurniture())
+            {
+                if (other == ignore) continue;
+                Vector3 delta = other.transform.position - point;
+                delta.y = 0f;
+                if (delta.magnitude < radius + GetFootprintRadius(other.gameObject) * 0.85f) return true;
+            }
+            return false;
+        }
+
+        /// <summary>Rotation that makes the front of a piece of furniture look toward a direction.</summary>
+        private static Quaternion FaceRotation(string kind, Vector3 direction)
+        {
+            // The sofa and chair fronts point along -Z in their local space; other kinds use +Z.
+            Quaternion look = Quaternion.LookRotation(direction.normalized, Vector3.up);
+            return kind is "sofa" or "chair" ? look * Quaternion.Euler(0f, 180f, 0f) : look;
+        }
+
+        // ----- Atmosphere -----
+
+        private string lightPreset = "neutral";
+        private float lightIntensity = 1f;
+
+        /// <summary>Applies a named lighting mood to the room and to every lamp.</summary>
+        private void ApplyLighting(string preset, float intensity)
+        {
+            preset = string.IsNullOrWhiteSpace(preset) ? "neutral" : preset.Trim().ToLowerInvariant();
+            intensity = Mathf.Clamp(intensity <= 0.01f ? 1f : intensity, 0.3f, 1.6f);
+            lightPreset = preset;
+            lightIntensity = intensity;
+
+            Color sun, ambient, lampColor;
+            float sunLevel, lampLevel;
+            switch (preset)
+            {
+                case "warm":   sun = new Color(1f, 0.74f, 0.45f);  ambient = new Color(0.52f, 0.38f, 0.28f); lampColor = new Color(1f, 0.68f, 0.35f); sunLevel = 0.75f; lampLevel = 1.6f; break;
+                case "cool":   sun = new Color(0.72f, 0.86f, 1f);  ambient = new Color(0.42f, 0.5f, 0.64f);  lampColor = new Color(0.8f, 0.9f, 1f);    sunLevel = 1.1f;  lampLevel = 0.8f; break;
+                case "dim":    sun = new Color(1f, 0.82f, 0.62f);  ambient = new Color(0.22f, 0.2f, 0.24f);  lampColor = new Color(1f, 0.72f, 0.42f);  sunLevel = 0.3f;  lampLevel = 1.8f; break;
+                case "bright": sun = new Color(1f, 0.98f, 0.94f);  ambient = new Color(0.68f, 0.7f, 0.76f);  lampColor = new Color(1f, 0.95f, 0.85f);  sunLevel = 1.6f;  lampLevel = 0.9f; break;
+                default:       sun = Color.white;                  ambient = new Color(0.52f, 0.55f, 0.62f); lampColor = new Color(1f, 0.88f, 0.62f);  sunLevel = 1.2f;  lampLevel = 1.0f; preset = "neutral"; break;
+            }
+
+            GameObject sunObject = GameObject.Find("Main Light");
+            if (sunObject != null && sunObject.TryGetComponent(out Light sunLight))
+            {
+                sunLight.color = sun;
+                sunLight.intensity = sunLevel * intensity;
+            }
+            RenderSettings.ambientLight = Color.Lerp(Color.black, ambient, Mathf.Clamp01(0.4f + 0.6f * intensity));
+
+            foreach (Light lamp in FindObjectsByType<Light>(FindObjectsInactive.Exclude).Where(l => l.type == LightType.Point))
+            {
+                lamp.color = lampColor;
+                lamp.intensity = lampLevel * intensity;
+            }
+            currentLampColor = lampColor;
+            currentLampIntensity = lampLevel * intensity;
+        }
+
+        private Color currentLampColor = new(1f, 0.88f, 0.62f);
+        private float currentLampIntensity = 1f;
+
+        private void AddLampGlow(Transform lamp)
+        {
+            var glow = new GameObject("Lamp Light").AddComponent<Light>();
+            glow.transform.SetParent(lamp, false);
+            glow.transform.localPosition = new Vector3(0f, 1.55f, 0f);
+            glow.type = LightType.Point;
+            glow.range = 4.5f;
+            glow.color = currentLampColor;
+            glow.intensity = currentLampIntensity;
+            glow.shadows = LightShadows.None;
         }
 
         private FurnitureMarker FindTarget(NestraAction action)
@@ -591,7 +749,9 @@ namespace MemoryRoom
             var snapshot = new NestraSceneSnapshot {
                 gazeTargetId = GetGazeTargetId(),
                 playerPosition = NestraVector3.From(camera != null ? camera.transform.position : Vector3.zero),
-                playerForward = NestraVector3.From(camera != null ? camera.transform.forward : Vector3.forward)
+                playerForward = NestraVector3.From(camera != null ? camera.transform.forward : Vector3.forward),
+                lightPreset = lightPreset,
+                lightIntensity = lightIntensity
             };
             foreach (FurnitureMarker marker in ActiveFurniture())
             {
@@ -611,6 +771,7 @@ namespace MemoryRoom
         private void RestoreSnapshot(NestraSceneSnapshot snapshot)
         {
             if (snapshot == null) return;
+            ApplyLighting(snapshot.lightPreset, snapshot.lightIntensity);
             foreach (FurnitureMarker marker in ActiveFurniture())
             {
                 marker.gameObject.SetActive(false);
@@ -629,9 +790,9 @@ namespace MemoryRoom
         private void EnsureDemoFurniture()
         {
             if (ActiveFurniture().Length > 0) return;
-            PlaceDemo("sofa", "beige", new Vector3(0f, 0f, 2.8f), 180f);
+            PlaceDemo("sofa", "beige", new Vector3(0f, 0f, 2.8f), 0f);
             PlaceDemo("table", "brown", new Vector3(0f, 0f, 1.25f), 0f);
-            PlaceDemo("chair", "orange", new Vector3(-2f, 0f, 1.9f), 140f);
+            PlaceDemo("chair", "orange", new Vector3(-2f, 0f, 1.9f), 288f);
             PlaceDemo("lamp", "yellow", new Vector3(2.65f, 0f, 2.7f), 0f);
         }
 
@@ -669,6 +830,7 @@ namespace MemoryRoom
                     AddPart(root.transform, "Base", new Vector3(0f, 0.08f, 0f), new Vector3(0.45f, 0.16f, 0.45f), Color.black);
                     AddPart(root.transform, "Stem", new Vector3(0f, 0.85f, 0f), new Vector3(0.08f, 1.55f, 0.08f), Color.black);
                     AddPart(root.transform, "Shade", new Vector3(0f, 1.62f, 0f), new Vector3(0.7f, 0.55f, 0.7f), baseColor);
+                    AddLampGlow(root.transform);
                     break;
                 default:
                     AddPart(root.transform, "Seat", new Vector3(0f, 0.48f, 0f), new Vector3(0.65f, 0.12f, 0.65f), baseColor);
@@ -747,40 +909,15 @@ namespace MemoryRoom
         private FurnitureMarker[] ActiveFurniture() => FindObjectsByType<FurnitureMarker>(FindObjectsInactive.Exclude)
             .Where(item => !item.IsTemplate && item.gameObject.activeInHierarchy).ToArray();
 
-        private void BuildStatusBoard()
-        {
-            GameObject board = GameObject.CreatePrimitive(PrimitiveType.Cube);
-            board.name = "NESTRA Voice Status";
-            board.transform.position = new Vector3(0f, 2.68f, 3.88f);
-            board.transform.localScale = new Vector3(3.7f, 0.42f, 0.055f);
-            board.GetComponent<Collider>().enabled = false;
-            board.GetComponent<Renderer>().material = MakeMaterial(new Color(0.05f, 0.12f, 0.18f), "Voice Board");
+        /// <summary>Short state label shown in the head-attached HUD.</summary>
+        public string HudMode => recording ? "LISTENING" : requestInFlight ? "THINKING" : HasPending ? "PREVIEW" : HasQuestion ? "QUESTION" : "READY";
 
-            GameObject textObject = new("Voice Status Text");
-            textObject.transform.SetParent(board.transform, false);
-            textObject.transform.localPosition = new Vector3(0f, 0f, -0.56f);
-            textObject.transform.localRotation = Quaternion.Euler(0f, 180f, 0f);
-            statusBoard = textObject.AddComponent<TextMesh>();
-            statusBoard.anchor = TextAnchor.MiddleCenter;
-            statusBoard.alignment = TextAlignment.Center;
-            statusBoard.fontSize = 48;
-            statusBoard.characterSize = 0.05f;
-            statusBoard.color = Color.white;
-        }
+        /// <summary>Latest assistant reply, without the instruction suffix (the HUD shows hints separately).</summary>
+        public string HudMessage => (status ?? string.Empty)
+            .Replace("  Confirm with the left trigger or cancel with the left grip.", string.Empty).Trim();
 
-        private void UpdateStatusBoard()
-        {
-            if (statusBoard == null) return;
-            string mode = recording ? "LISTENING" : requestInFlight ? "THINKING" : HasPending ? "PREVIEW" : HasQuestion ? "QUESTION" : "READY";
-            statusBoard.text = $"NESTRA VOICE  |  {mode}\n{TrimForBoard(status, 92)}\nY speak  •  Left trigger confirm  •  Left grip cancel";
-        }
-
-        private static string TrimForBoard(string value, int max)
-        {
-            if (string.IsNullOrWhiteSpace(value)) return "";
-            string clean = value.Replace('\n', ' ').Trim();
-            return clean.Length <= max ? clean : clean[..(max - 1)] + "…";
-        }
+        /// <summary>What the user last said or typed.</summary>
+        public string HudTranscript => lastTranscript ?? string.Empty;
 
         private static Bounds GetBounds(GameObject root)
         {
@@ -889,11 +1026,29 @@ namespace MemoryRoom
                 string color = Colors.FirstOrDefault(c => Has(clause, c)) ?? "";
                 float size = Regex.IsMatch(clause, @"\b(bigger|larger|wider)\b") ? 1.2f
                     : Regex.IsMatch(clause, @"\b(smaller|narrower)\b") ? 0.82f : 1f;
-                if (Regex.IsMatch(clause, @"\b(warmer|cozier|cosier)\b"))
+                string mood = Regex.IsMatch(clause, @"\b(warmer|cozier|cosier|romantic)\b") ? "warm"
+                    : Regex.IsMatch(clause, @"\b(cooler|fresher)\b") ? "cool"
+                    : Regex.IsMatch(clause, @"\b(dim|darker|movie)\b") ? "dim"
+                    : Regex.IsMatch(clause, @"\b(brighter|lighter)\b") ? "bright"
+                    : Regex.IsMatch(clause, @"\breset (?:the )?light") ? "neutral" : "";
+                if (mood != "" && !Regex.IsMatch(clause, @"\b(chair|table|sofa|couch|lamp)\b"))
                 {
+                    result.actions.Add(new NestraAction { type = "lighting", lightPreset = mood, lightIntensity = mood == "warm" ? 0.85f : 1f });
                     var sofa = scene.objects.FirstOrDefault(o => o.kind == "sofa");
-                    if (sofa != null) result.actions.Add(new NestraAction { type = "recolor", targetId = sofa.id, color = "orange" });
-                    result.actions.Add(new NestraAction { type = "add", furnitureType = "lamp", color = "yellow", x = 2.7f, z = 2.5f });
+                    if (mood == "warm" && sofa != null && !scene.objects.Any(o => o.kind == "lamp" && Vector3.Distance(o.position.ToVector3(), sofa.position.ToVector3()) < 2.4f))
+                        result.actions.Add(new NestraAction { type = "add", furnitureType = "lamp", color = "yellow", relation = "near", referenceId = sofa.id });
+                    continue;
+                }
+                var relationMatch = Regex.Match(clause, @"\b(?:next to|near|beside|by)\s+(?:the\s+)?(sofa|couch|table|desk|chair|seat|lamp|light)\b");
+                if ((Has(clause, "add") || Has(clause, "place") || Has(clause, "put")) && relationMatch.Success)
+                {
+                    string referenceKind = NormalizeKind(relationMatch.Groups[1].Value);
+                    string itemKind = NormalizeKind(Kinds.FirstOrDefault(k => Has(clause.Substring(0, relationMatch.Index), k)) ?? "");
+                    var referenceObject = scene.objects.FirstOrDefault(o => o.kind == referenceKind);
+                    if (itemKind == "") return Unsupported();
+                    if (referenceObject == null) return new NestraActionPlan { assistantMessage = $"There is no {referenceKind} in the room." };
+                    result.actions.Add(new NestraAction { type = "add", furnitureType = itemKind, color = color, relation = "near",
+                        referenceId = referenceObject.id, quantity = Has(clause, "two") || Has(clause, "2") ? 2 : 1 });
                     continue;
                 }
                 if (Has(clause, "add") || Has(clause, "place"))

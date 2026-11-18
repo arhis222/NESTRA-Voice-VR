@@ -1,0 +1,459 @@
+using System.Collections;
+using System.Collections.Generic;
+using System.Text;
+using UnityEngine;
+
+namespace MemoryRoom
+{
+    /// <summary>
+    /// Head-attached interface: a compact status chip (upper right), a conversation card that shows
+    /// the complete assistant reply, and a toggleable controls panel. Panels are dark rounded
+    /// glass cards that always render on top of the room; the anchor trails the head smoothly.
+    /// </summary>
+    internal sealed class NestraHud : MonoBehaviour
+    {
+        private const int FontPx = 64;
+        private const float DefaultScale = 0.1f;
+        private const float PanelDistance = 1.5f;
+        private const float CardIdleSeconds = 16f;
+
+        private static readonly Color Ink = new(0.96f, 0.97f, 0.99f);
+        private static readonly Color Muted = new(0.62f, 0.68f, 0.76f);
+        private static readonly Color Glass = new(0.055f, 0.07f, 0.1f, 0.9f);
+
+        private Font font;
+        private float unitsPerPixel = DefaultScale;
+        private bool calibrated;
+        private Transform anchor;
+        private Camera headCamera;
+        private NestraVoiceAssistant assistant;
+        private Texture2D roundedTexture;
+
+        private Panel chip;
+        private Panel card;
+        private Panel help;
+        private bool helpVisible;
+        private string toolLine = string.Empty;
+        private string pointerLine = string.Empty;
+
+        private string lastReply = string.Empty;
+        private string lastTranscript = string.Empty;
+        private float lastChange = -100f;
+
+        public static NestraHud Create(Camera camera, NestraVoiceAssistant assistant)
+        {
+            var host = new GameObject("NESTRA HUD");
+            NestraHud hud = host.AddComponent<NestraHud>();
+            hud.headCamera = camera;
+            hud.assistant = assistant;
+            return hud;
+        }
+
+        public void SetToolLine(string tool, string pointer)
+        {
+            toolLine = tool;
+            pointerLine = pointer;
+        }
+
+        public bool ToggleHelp()
+        {
+            helpVisible = !helpVisible;
+            return helpVisible;
+        }
+
+        private void Awake()
+        {
+            font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
+            roundedTexture = MakeRoundedTexture();
+            anchor = new GameObject("HUD Anchor").transform;
+            anchor.SetParent(transform, false);
+            chip = new Panel(this, "Status Chip", new Vector2(1f, 1f));
+            card = new Panel(this, "Conversation Card", new Vector2(0.5f, 1f));
+            help = new Panel(this, "Controls Panel", new Vector2(0.5f, 0.5f));
+            StartCoroutine(Calibrate());
+        }
+
+        /// <summary>Measures how many world units one font pixel occupies in a TextMesh.</summary>
+        private IEnumerator Calibrate()
+        {
+            const float probeSize = 0.01f;
+            const string probe = "MMMMMMMMMM";
+            var probeObject = new GameObject("HUD Probe");
+            probeObject.transform.SetParent(transform, false);
+            var mesh = probeObject.AddComponent<TextMesh>();
+            mesh.font = font;
+            mesh.fontSize = FontPx;
+            mesh.characterSize = probeSize;
+            mesh.text = probe;
+            probeObject.GetComponent<MeshRenderer>().sharedMaterial = font.material;
+            yield return new WaitForEndOfFrame();
+            yield return new WaitForEndOfFrame();
+
+            float width = probeObject.GetComponent<MeshRenderer>().bounds.size.x;
+            float advance = MeasureAdvance(probe);
+            float measured = advance > 0f ? width / (advance * probeSize) : 0f;
+            if (measured > 0.02f && measured < 0.5f) unitsPerPixel = measured;
+            Debug.Log($"NESTRA HUD text scale {unitsPerPixel:F4} (probe width {width:F4}, advance {advance:F1})");
+            Destroy(probeObject);
+            calibrated = true;
+        }
+
+        private void LateUpdate()
+        {
+            if (headCamera == null || anchor == null) return;
+            Transform head = headCamera.transform;
+            anchor.position = head.position;
+            anchor.rotation = Quaternion.Slerp(anchor.rotation, head.rotation, 1f - Mathf.Exp(-7f * Time.deltaTime));
+
+            if (!calibrated || assistant == null)
+            {
+                chip.SetVisible(false);
+                card.SetVisible(false);
+                help.SetVisible(false);
+                return;
+            }
+
+            UpdateChip();
+            UpdateCard();
+            UpdateHelp();
+        }
+
+        // ----- Panels -----
+
+        private void UpdateChip()
+        {
+            Color accent = StateColor(assistant.HudMode);
+            var blocks = new List<Block>
+            {
+                new("● " + assistant.HudMode, 0.034f, accent),
+                new(toolLine, 0.026f, Ink),
+                new(pointerLine + (helpVisible ? string.Empty : "   |   L-stick click: controls"), 0.021f, Muted)
+            };
+            chip.Layout(blocks, accent, 0.5f, 0.78f, 0.018f);
+            chip.Place(anchor, new Vector3(0.62f, 0.36f, PanelDistance));
+        }
+
+        private void UpdateCard()
+        {
+            string reply = assistant.HudMessage ?? string.Empty;
+            string transcript = assistant.HudTranscript ?? string.Empty;
+            if (reply != lastReply || transcript != lastTranscript)
+            {
+                lastReply = reply;
+                lastTranscript = transcript;
+                lastChange = Time.unscaledTime;
+            }
+
+            bool active = assistant.HudMode != "READY";
+            bool visible = !helpVisible && (active || Time.unscaledTime - lastChange < CardIdleSeconds) &&
+                           (reply.Length > 0 || transcript.Length > 0 || active);
+            if (!visible)
+            {
+                card.SetVisible(false);
+                return;
+            }
+
+            Color accent = StateColor(assistant.HudMode);
+            var blocks = new List<Block> { new("NESTRA  -  " + assistant.HudMode, 0.026f, accent) };
+            if (transcript.Length > 0) blocks.Add(new("You: “" + transcript + "”", 0.031f, Muted));
+            if (reply.Length > 0) blocks.Add(new(reply, 0.038f, Ink));
+            blocks.Add(new(HintFor(assistant.HudMode), 0.025f, accent));
+
+            card.Layout(blocks, accent, 0.62f, 1.1f, 0.026f);
+            card.Place(anchor, new Vector3(0f, -0.2f, PanelDistance));
+        }
+
+        private void UpdateHelp()
+        {
+            if (!helpVisible)
+            {
+                help.SetVisible(false);
+                return;
+            }
+            var blocks = new List<Block>
+            {
+                new("CONTROLS", 0.028f, StateColor("READY")),
+                new("Y   speak to NESTRA", 0.034f, Ink),
+                new("Left trigger   apply the preview", 0.034f, Ink),
+                new("Left grip   cancel", 0.034f, Ink),
+                new("Right trigger   place or paint", 0.034f, Ink),
+                new("Right grip   grab furniture", 0.034f, Ink),
+                new("A   change tool        X   change item", 0.034f, Ink),
+                new("B   delete the aimed object", 0.034f, Ink),
+                new("Left stick   move        Right stick   rotate", 0.034f, Ink),
+                new("Right stick click   pointer: head or hand", 0.034f, Ink),
+                new("Left stick click   close this panel", 0.03f, Muted)
+            };
+            help.Layout(blocks, StateColor("READY"), 0.9f, 1.25f, 0.032f);
+            help.Place(anchor, new Vector3(0f, 0.02f, PanelDistance));
+        }
+
+        private static string HintFor(string mode) => mode switch
+        {
+            "LISTENING" => "Press Y again to stop",
+            "THINKING" => "Working on it...",
+            "PREVIEW" => "Left trigger  apply      Left grip  cancel",
+            "QUESTION" => "Look at the item and say “this one”      Left grip  cancel",
+            _ => "Y  speak"
+        };
+
+        private static Color StateColor(string mode) => mode switch
+        {
+            "LISTENING" => new Color(1f, 0.42f, 0.42f),
+            "THINKING" => new Color(1f, 0.78f, 0.34f),
+            "PREVIEW" => new Color(0.37f, 0.9f, 0.66f),
+            "QUESTION" => new Color(0.5f, 0.72f, 1f),
+            _ => new Color(0.6f, 0.74f, 0.9f)
+        };
+
+        // ----- Text measuring -----
+
+        private float MeasureAdvance(string text)
+        {
+            font.RequestCharactersInTexture(text, FontPx, FontStyle.Normal);
+            float total = 0f;
+            foreach (char c in text)
+                if (font.GetCharacterInfo(c, out CharacterInfo info, FontPx, FontStyle.Normal)) total += info.advance;
+            return total;
+        }
+
+        private float MeasureWidth(string text, float em) => MeasureAdvance(text) * unitsPerPixel * (em / (FontPx * unitsPerPixel));
+
+        private List<string> Wrap(string text, float em, float maxWidth)
+        {
+            var lines = new List<string>();
+            foreach (string paragraph in text.Split('\n'))
+            {
+                var line = new StringBuilder();
+                foreach (string word in paragraph.Split(' '))
+                {
+                    string candidate = line.Length == 0 ? word : line + " " + word;
+                    if (MeasureWidth(candidate, em) <= maxWidth || line.Length == 0)
+                    {
+                        line.Clear();
+                        line.Append(candidate);
+                        while (MeasureWidth(line.ToString(), em) > maxWidth && line.Length > 4)
+                        {
+                            // A single very long token: split it.
+                            int cut = line.Length - 1;
+                            while (cut > 1 && MeasureWidth(line.ToString(0, cut), em) > maxWidth) cut--;
+                            lines.Add(line.ToString(0, cut));
+                            string rest = line.ToString(cut, line.Length - cut);
+                            line.Clear();
+                            line.Append(rest);
+                        }
+                    }
+                    else
+                    {
+                        lines.Add(line.ToString());
+                        line.Clear();
+                        line.Append(word);
+                    }
+                }
+                lines.Add(line.ToString());
+            }
+            return lines;
+        }
+
+        private struct Block
+        {
+            public string Text;
+            public float Em;
+            public Color Color;
+            public Block(string text, float em, Color color)
+            {
+                Text = text;
+                Em = em;
+                Color = color;
+            }
+        }
+
+        // ----- Panel implementation -----
+
+        private sealed class Panel
+        {
+            private const float Padding = 0.024f;
+            private const float BarWidth = 0.007f;
+            private const float Corner = 0.024f;
+            private const float LineFactor = 1.2f;
+            private const float RightGutter = 0.03f;
+
+            private readonly NestraHud owner;
+            private readonly Vector2 pivot;
+            private readonly Transform root;
+            private readonly MeshFilter backdropFilter;
+            private readonly Mesh backdropMesh = new();
+            private readonly Material backdropMaterial;
+            private readonly Material barMaterial;
+            private readonly Transform bar;
+            private readonly List<TextMesh> texts = new();
+            private Vector2 lastSize = Vector2.zero;
+
+            public Panel(NestraHud owner, string name, Vector2 pivot)
+            {
+                this.owner = owner;
+                this.pivot = pivot;
+                root = new GameObject(name).transform;
+                root.SetParent(owner.anchor, false);
+
+                Shader shader = Resources.Load<Shader>("NestraOverlay") ?? Shader.Find("Sprites/Default");
+                var backdrop = new GameObject("Backdrop");
+                backdrop.transform.SetParent(root, false);
+                backdropFilter = backdrop.AddComponent<MeshFilter>();
+                backdropFilter.sharedMesh = backdropMesh;
+                var renderer = backdrop.AddComponent<MeshRenderer>();
+                backdropMaterial = new Material(shader) { mainTexture = owner.roundedTexture, color = Glass, renderQueue = 4000 };
+                renderer.sharedMaterial = backdropMaterial;
+
+                var barObject = GameObject.CreatePrimitive(PrimitiveType.Quad);
+                Object.Destroy(barObject.GetComponent<Collider>());
+                bar = barObject.transform;
+                bar.SetParent(root, false);
+                barMaterial = new Material(shader) { mainTexture = Texture2D.whiteTexture, renderQueue = 4001 };
+                barObject.GetComponent<MeshRenderer>().sharedMaterial = barMaterial;
+                SetVisible(false);
+            }
+
+            public void SetVisible(bool visible)
+            {
+                if (root.gameObject.activeSelf != visible) root.gameObject.SetActive(visible);
+            }
+
+            public void Place(Transform anchor, Vector3 anchorLocalPosition)
+            {
+                root.localPosition = anchorLocalPosition;
+                root.localRotation = Quaternion.identity;
+            }
+
+            public void Layout(List<Block> blocks, Color accent, float minWidth, float maxWidth, float gap)
+            {
+                float contentMax = maxWidth - Padding * 2f - BarWidth - 0.012f - RightGutter;
+                var wrapped = new List<List<string>>();
+                float widest = 0f;
+                float height = Padding * 2f;
+                foreach (Block block in blocks)
+                {
+                    List<string> lines = string.IsNullOrEmpty(block.Text) ? new List<string>() : owner.Wrap(block.Text, block.Em, contentMax);
+                    wrapped.Add(lines);
+                    foreach (string line in lines) widest = Mathf.Max(widest, owner.MeasureWidth(line, block.Em));
+                    if (lines.Count > 0) height += lines.Count * block.Em * LineFactor + gap;
+                }
+                height -= gap;
+
+                float width = Mathf.Clamp(widest + Padding * 2f + BarWidth + 0.012f + RightGutter, minWidth, maxWidth);
+                BuildBackdrop(width, height);
+                backdropMaterial.color = Glass;
+                barMaterial.color = accent;
+
+                float left = -pivot.x * width;
+                float bottom = -pivot.y * height;
+                bar.localPosition = new Vector3(left + Padding * 0.55f + BarWidth * 0.5f, bottom + height * 0.5f, -0.001f);
+                bar.localScale = new Vector3(BarWidth, height - Padding * 1.4f, 1f);
+
+                float cursor = bottom + height - Padding;
+                int used = 0;
+                for (int i = 0; i < blocks.Count; i++)
+                {
+                    if (wrapped[i].Count == 0) continue;
+                    TextMesh text = TextAt(used++);
+                    Block block = blocks[i];
+                    text.gameObject.SetActive(true);
+                    text.text = string.Join("\n", wrapped[i]);
+                    text.color = block.Color;
+                    text.characterSize = block.Em / (FontPx * owner.unitsPerPixel);
+                    text.transform.localPosition = new Vector3(left + Padding + BarWidth + 0.012f, cursor, -0.003f);
+                    cursor -= wrapped[i].Count * block.Em * LineFactor + gap;
+                }
+                for (int i = used; i < texts.Count; i++) texts[i].gameObject.SetActive(false);
+                SetVisible(true);
+            }
+
+            private TextMesh TextAt(int index)
+            {
+                while (texts.Count <= index)
+                {
+                    var go = new GameObject("Text");
+                    go.transform.SetParent(root, false);
+                    var mesh = go.AddComponent<TextMesh>();
+                    mesh.font = owner.font;
+                    mesh.fontSize = FontPx;
+                    mesh.anchor = TextAnchor.UpperLeft;
+                    mesh.alignment = TextAlignment.Left;
+                    mesh.richText = false;
+                    var renderer = go.GetComponent<MeshRenderer>();
+                    renderer.material = new Material(owner.font.material) { renderQueue = 4002 };
+                    texts.Add(mesh);
+                }
+                return texts[index];
+            }
+
+            private void BuildBackdrop(float width, float height)
+            {
+                var size = new Vector2(width, height);
+                if ((size - lastSize).sqrMagnitude < 0.0000001f && backdropMesh.vertexCount > 0) return;
+                lastSize = size;
+
+                float x0 = -pivot.x * width;
+                float y0 = -pivot.y * height;
+                float b = Mathf.Min(Corner, width * 0.5f, height * 0.5f);
+                float[] xs = { x0, x0 + b, x0 + width - b, x0 + width };
+                float[] ys = { y0, y0 + b, y0 + height - b, y0 + height };
+                float ub = RoundedBorderUv;
+                float[] us = { 0f, ub, 1f - ub, 1f };
+
+                var vertices = new Vector3[16];
+                var uvs = new Vector2[16];
+                for (int y = 0; y < 4; y++)
+                    for (int x = 0; x < 4; x++)
+                    {
+                        vertices[y * 4 + x] = new Vector3(xs[x], ys[y], 0f);
+                        uvs[y * 4 + x] = new Vector2(us[x], us[y]);
+                    }
+
+                var triangles = new List<int>(54);
+                for (int y = 0; y < 3; y++)
+                    for (int x = 0; x < 3; x++)
+                    {
+                        int i = y * 4 + x;
+                        triangles.AddRange(new[] { i, i + 4, i + 1, i + 1, i + 4, i + 5 });
+                    }
+
+                backdropMesh.Clear();
+                backdropMesh.vertices = vertices;
+                backdropMesh.uv = uvs;
+                backdropMesh.triangles = triangles.ToArray();
+                backdropMesh.RecalculateBounds();
+            }
+        }
+
+        // ----- Rounded rectangle texture (9-slice) -----
+
+        private const int TextureSize = 64;
+        private const float TextureRadius = 22f;
+        private static float RoundedBorderUv => (TextureRadius + 1f) / TextureSize;
+
+        private static Texture2D MakeRoundedTexture()
+        {
+            var texture = new Texture2D(TextureSize, TextureSize, TextureFormat.RGBA32, false)
+            {
+                wrapMode = TextureWrapMode.Clamp,
+                filterMode = FilterMode.Bilinear,
+                name = "NESTRA Rounded Panel"
+            };
+            float half = TextureSize * 0.5f;
+            for (int y = 0; y < TextureSize; y++)
+            {
+                for (int x = 0; x < TextureSize; x++)
+                {
+                    float px = Mathf.Abs(x + 0.5f - half) - (half - TextureRadius);
+                    float py = Mathf.Abs(y + 0.5f - half) - (half - TextureRadius);
+                    float distance = new Vector2(Mathf.Max(px, 0f), Mathf.Max(py, 0f)).magnitude +
+                                     Mathf.Min(Mathf.Max(px, py), 0f) - TextureRadius;
+                    texture.SetPixel(x, y, new Color(1f, 1f, 1f, Mathf.Clamp01(0.5f - distance)));
+                }
+            }
+            texture.Apply(false, true);
+            return texture;
+        }
+    }
+}

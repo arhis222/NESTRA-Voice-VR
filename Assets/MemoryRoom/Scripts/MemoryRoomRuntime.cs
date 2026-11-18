@@ -34,7 +34,6 @@ namespace MemoryRoom
         private Transform leftController;
         private Transform rightController;
         private LineRenderer rightRay;
-        private TextMesh hud;
 
         private InputDevice leftDevice;
         private InputDevice rightDevice;
@@ -62,6 +61,12 @@ namespace MemoryRoom
         private float nextTrackingLog;
         private Transform rayReticle;
 
+        private NestraHud nestraHud;
+        private bool gazePointer = true;
+        private bool previousStickLeft;
+        private bool previousStickRight;
+        private NestraVoiceAssistant assistant;
+
         private Material roomMaterial;
         private Material accentMaterial;
         private Material previewMaterial;
@@ -83,10 +88,11 @@ namespace MemoryRoom
             BuildRoom();
             BuildFurnitureTemplates();
             BuildRig();
-            BuildInstructionBoard();
             SetMode(ToolMode.Furniture);
-            if (GetComponent<NestraVoiceAssistant>() == null)
-                gameObject.AddComponent<NestraVoiceAssistant>();
+            assistant = GetComponent<NestraVoiceAssistant>();
+            if (assistant == null)
+                assistant = gameObject.AddComponent<NestraVoiceAssistant>();
+            nestraHud = NestraHud.Create(playerCamera, assistant);
         }
 
         private void Update()
@@ -95,6 +101,7 @@ namespace MemoryRoom
             UpdateTrackedPoses();
             UpdateLocomotion();
             UpdateToolSelection();
+            UpdateHudToggles();
             UpdateRay();
             UpdateToolAction();
             UpdateGrab();
@@ -276,15 +283,22 @@ namespace MemoryRoom
             return root;
         }
 
-        private void BuildInstructionBoard()
-        {
-            GameObject board = CreateCube("Instruction Board", new Vector3(0f, 1.75f, 3.88f), new Vector3(3.7f, 1.35f, 0.06f),
-                MakeMaterial(new Color(0.06f, 0.09f, 0.13f), "Board Material"));
-            board.GetComponent<Collider>().enabled = false;
+        private Ray AimRay => gazePointer
+            ? new Ray(playerCamera.transform.position, playerCamera.transform.forward)
+            : new Ray(rightController.position, rightController.forward);
 
-            hud = CreateText("HUD", board.transform, new Vector3(0f, 0f, -0.04f), 0.055f, Color.white,
-                TextAnchor.MiddleCenter, TextAlignment.Center);
-            hud.transform.localRotation = Quaternion.Euler(0f, 180f, 0f);
+        private Transform GrabAnchor => gazePointer ? playerCamera.transform : rightController;
+
+        private void UpdateHudToggles()
+        {
+            bool stickRight = ReadButton(rightDevice, CommonUsages.primary2DAxisClick) || Input.GetKey(KeyCode.P);
+            bool stickLeft = ReadButton(leftDevice, CommonUsages.primary2DAxisClick) || Input.GetKey(KeyCode.H);
+
+            if (stickRight && !previousStickRight) gazePointer = !gazePointer;
+            if (stickLeft && !previousStickLeft && nestraHud != null)
+                nestraHud.ToggleHelp();
+            previousStickRight = stickRight;
+            previousStickLeft = stickLeft;
         }
 
         private void RefreshDevices()
@@ -416,11 +430,15 @@ namespace MemoryRoom
 
         private void UpdateRay()
         {
-            Ray ray = new(rightController.position, rightController.forward);
+            Ray ray = AimRay;
             Vector3 end = ray.origin + ray.direction * RayLength;
             bool didHit = Physics.Raycast(ray, out RaycastHit hit, RayLength);
             if (didHit) end = hit.point;
-            rightRay.SetPosition(0, ray.origin);
+            // The gaze ray starts at the eyes; draw it from just below the view centre so the beam is visible.
+            Vector3 visualStart = gazePointer
+                ? ray.origin + ray.direction * 0.3f - playerCamera.transform.up * 0.12f
+                : ray.origin;
+            rightRay.SetPosition(0, visualStart);
             rightRay.SetPosition(1, end);
             if (rayReticle != null)
             {
@@ -496,7 +514,7 @@ namespace MemoryRoom
             bool grip = ReadFloat(rightDevice, CommonUsages.grip) > 0.65f || Input.GetKey(KeyCode.G);
             if (grip && !previousGrip)
             {
-                Ray ray = new(rightController.position, rightController.forward);
+                Ray ray = AimRay;
                 if (Physics.Raycast(ray, out RaycastHit hit, RayLength))
                 {
                     FurnitureMarker marker = hit.collider.GetComponentInParent<FurnitureMarker>();
@@ -504,7 +522,7 @@ namespace MemoryRoom
                     {
                         grabbed = marker.gameObject;
                         grabbedOriginalParent = grabbed.transform.parent;
-                        grabbed.transform.SetParent(rightController, true);
+                        grabbed.transform.SetParent(GrabAnchor, true);
                         SendHaptic(rightDevice);
                     }
                 }
@@ -555,7 +573,9 @@ namespace MemoryRoom
 
         private void AddPaintPoint()
         {
-            Vector3 point = rightController.position + rightController.forward * 0.12f;
+            Vector3 point = gazePointer
+                ? playerCamera.transform.position + playerCamera.transform.forward * 0.6f
+                : rightController.position + rightController.forward * 0.12f;
             if (activeStroke == null)
             {
                 GameObject stroke = new("Paint Stroke");
@@ -586,7 +606,7 @@ namespace MemoryRoom
 
         private void PlaceNote()
         {
-            Ray ray = new(rightController.position, rightController.forward);
+            Ray ray = AimRay;
             if (!Physics.Raycast(ray, out RaycastHit hit, RayLength)) return;
 
             var note = new GameObject("Spatial Note " + (++noteCounter));
@@ -605,7 +625,7 @@ namespace MemoryRoom
 
         private void DeleteAimedObject()
         {
-            Ray ray = new(rightController.position, rightController.forward);
+            Ray ray = AimRay;
             if (!Physics.Raycast(ray, out RaycastHit hit, RayLength)) return;
             FurnitureMarker marker = hit.collider.GetComponentInParent<FurnitureMarker>();
             if (marker != null)
@@ -623,7 +643,7 @@ namespace MemoryRoom
 
         private void UpdateHud()
         {
-            if (hud == null) return;
+            if (nestraHud == null) return;
             string selection = mode switch
             {
                 ToolMode.Furniture => furnitureTemplates[furnitureIndex].name,
@@ -631,13 +651,7 @@ namespace MemoryRoom
                 ToolMode.Note => noteTemplates[noteIndex],
                 _ => string.Empty
             };
-            hud.text =
-                "MEMORYROOM VR\n\n" +
-                $"MODE: {mode.ToString().ToUpper()}  |  {selection}\n\n" +
-                "Quest: A change tool • X change item • Trigger use\n" +
-                "Grip grab • B delete • Left stick move • Right stick rotate\n\n" +
-                "Mac: Tab tool • C item • Click use • G grab\n" +
-                "Delete remove • WASD move • Q/E rotate • Right-drag look";
+            nestraHud.SetToolLine($"{mode}  -  {selection}", "Pointer: " + (gazePointer ? "Head" : "Hand"));
         }
 
         private static bool ReadButton(InputDevice device, InputFeatureUsage<bool> usage)

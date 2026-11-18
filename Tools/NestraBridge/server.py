@@ -42,7 +42,7 @@ ACTION_SCHEMA = {
                 "type": "object",
                 "additionalProperties": False,
                 "properties": {
-                    "type": {"type": "string", "enum": ["replace", "move", "rotate", "scale", "recolor", "add", "remove"]},
+                    "type": {"type": "string", "enum": ["replace", "move", "rotate", "scale", "recolor", "add", "remove", "lighting"]},
                     "targetId": {"type": "string"},
                     "targetKind": {"type": "string", "enum": ["", "sofa", "table", "chair", "lamp"]},
                     "furnitureType": {"type": "string", "enum": ["", "sofa", "table", "chair", "lamp"]},
@@ -53,8 +53,14 @@ ACTION_SCHEMA = {
                     "z": {"type": "number", "minimum": -3.65, "maximum": 3.65},
                     "rotationY": {"type": "number", "minimum": -360, "maximum": 360},
                     "quantity": {"type": "integer", "minimum": 1, "maximum": 4},
+                    "relation": {"type": "string", "enum": ["", "near", "next_to", "in_front_of", "between", "face"]},
+                    "referenceId": {"type": "string"},
+                    "referenceId2": {"type": "string"},
+                    "lightPreset": {"type": "string", "enum": ["", "warm", "cool", "neutral", "dim", "bright"]},
+                    "lightIntensity": {"type": "number", "minimum": 0.3, "maximum": 1.6},
                 },
-                "required": ["type", "targetId", "targetKind", "furnitureType", "color", "scaleFactor", "positionMode", "x", "z", "rotationY", "quantity"],
+                "required": ["type", "targetId", "targetKind", "furnitureType", "color", "scaleFactor", "positionMode", "x", "z", "rotationY", "quantity",
+                             "relation", "referenceId", "referenceId2", "lightPreset", "lightIntensity"],
             },
         },
     },
@@ -76,7 +82,20 @@ and playerPosition. If a request cannot be fulfilled, ask for a supported altern
 Never generate code. Never use actions outside the schema.
 Describe the preview in plain English, including the affected furniture.
 Keep objects within room bounds and avoid excessive scale. Use relative movement unless the user gives a clear location.
-For "warmer" or "cozier", prefer warm colors and at most one additional lamp.
+Spatial relations: when the user places or moves something relative to another object ("next to the sofa",
+"near the window side chair", "between the two chairs", "in front of the sofa", "face the table"), do not guess
+coordinates. Set relation to near, next_to, in_front_of, between or face, put the reference object's exact ID in
+referenceId (and the second object in referenceId2 for between). The app computes a free position. Use x=0 and z=0
+in that case. For "face", use a rotate action whose referenceId is the object to look at.
+Atmosphere and lighting: for "warmer", "cozier", "romantic" or "evening" use a lighting action with lightPreset warm
+(lightIntensity 0.7-0.9); "cooler" or "fresh" use cool; "dim", "darker" or "movie night" use dim; "brighter" or
+"lighter" use bright; "reset the lighting" uses neutral. lighting actions use empty targetId and referenceId, lightIntensity 1.0 unless
+the user states a level. You may combine one lighting action with at most two furniture actions
+(for example one extra lamp placed near the sofa). For an abstract goal such as "make this room comfortable for
+watching a movie" propose a short coherent plan (orient seating toward the table, dim lighting) and describe it
+in assistantMessage so the user can confirm it.
+For every non-lighting, non-relation action set relation to an empty string, referenceId and referenceId2 to empty
+strings, lightPreset to an empty string and lightIntensity to 1.0.
 """
 
 
@@ -142,8 +161,13 @@ def create_plan(command: str, scene: dict, turns: list | None = None) -> dict:
         if pointing and (selected not in existing or any(a["type"] == "add" or a["targetId"] != selected for a in actions)):
             return {"responseType": "clarification", "assistantMessage": "Which item? Look at it and say this one.", "actions": []}
         for action in actions:
-            if action["type"] != "add" and action["targetId"] not in existing:
+            if action["type"] not in ("add", "lighting") and action["targetId"] not in existing:
                 return {"responseType": "clarification", "assistantMessage": "Which item should I change? Look at it and say this one.", "actions": []}
+            for key in ("referenceId", "referenceId2"):
+                if action.get(key) and action[key] not in existing:
+                    return {"responseType": "clarification", "assistantMessage": "Which object do you mean? Look at it and say this one.", "actions": []}
+            if action.get("relation") == "between" and not (action.get("referenceId") and action.get("referenceId2")):
+                return {"responseType": "clarification", "assistantMessage": "Between which two objects?", "actions": []}
     return plan
 
 
@@ -248,10 +272,14 @@ def self_test() -> None:
         "actions": [{
             "type": "recolor", "targetId": "sofa-1", "targetKind": "sofa", "furnitureType": "",
             "color": "blue", "scaleFactor": 1.0, "positionMode": "", "x": 0.0, "z": 0.0,
-            "rotationY": 0.0, "quantity": 1,
+            "rotationY": 0.0, "quantity": 1, "relation": "", "referenceId": "", "referenceId2": "",
+            "lightPreset": "", "lightIntensity": 1.0,
         }],
     }
     json.dumps(sample)
+    item_props = ACTION_SCHEMA["properties"]["actions"]["items"]
+    assert set(item_props["required"]) == set(item_props["properties"]), "strict schema: all properties must be required"
+    assert "lighting" in item_props["properties"]["type"]["enum"]
     print("NESTRA_BRIDGE_SELF_TEST_OK")
 
 
