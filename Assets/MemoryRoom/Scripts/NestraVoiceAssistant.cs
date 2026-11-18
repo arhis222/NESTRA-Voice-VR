@@ -805,7 +805,11 @@ namespace MemoryRoom
 
         private static Material MakeMaterial(Color color, string materialName)
         {
-            Shader shader = Shader.Find("Universal Render Pipeline/Lit") ?? Shader.Find("Standard");
+            Shader shader = Resources.Load<Shader>("NestraRuntimeColor")
+                ?? Shader.Find("Universal Render Pipeline/Lit")
+                ?? Shader.Find("Standard");
+            if (shader == null)
+                throw new InvalidOperationException("NESTRA runtime shader is missing from the build.");
             return new Material(shader) { name = materialName, color = color };
         }
 

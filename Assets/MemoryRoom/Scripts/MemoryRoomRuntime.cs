@@ -106,7 +106,11 @@ namespace MemoryRoom
 
         private static Material MakeMaterial(Color color, string materialName)
         {
-            Shader shader = Shader.Find("Universal Render Pipeline/Lit") ?? Shader.Find("Standard");
+            Shader shader = Resources.Load<Shader>("NestraRuntimeColor")
+                ?? Shader.Find("Universal Render Pipeline/Lit")
+                ?? Shader.Find("Standard");
+            if (shader == null)
+                throw new InvalidOperationException("NESTRA runtime shader is missing from the build.");
             var material = new Material(shader) { name = materialName, color = color };
             return material;
         }
@@ -132,7 +136,11 @@ namespace MemoryRoom
                 sphere.transform.position = new Vector3(0f, EyeHeight, 0f);
                 sphere.transform.localScale = new Vector3(22f, 22f, -22f);
                 Destroy(sphere.GetComponent<Collider>());
-                Shader unlit = Shader.Find("Universal Render Pipeline/Unlit") ?? Shader.Find("Unlit/Texture");
+                Shader unlit = Resources.Load<Shader>("NestraRuntimeColor")
+                    ?? Shader.Find("Universal Render Pipeline/Unlit")
+                    ?? Shader.Find("Unlit/Texture");
+                if (unlit == null)
+                    throw new InvalidOperationException("NESTRA panorama shader is missing from the build.");
                 Material panoMaterial = new Material(unlit) { name = "Panorama Material", mainTexture = panorama };
                 sphere.GetComponent<Renderer>().material = panoMaterial;
             }
