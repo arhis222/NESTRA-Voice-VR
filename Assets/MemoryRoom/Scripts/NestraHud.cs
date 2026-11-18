@@ -65,6 +65,17 @@ namespace MemoryRoom
         {
             font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
             roundedTexture = MakeRoundedTexture();
+            // First launch: show the controls once so new users see them without hunting for a button.
+            try
+            {
+                helpVisible = PlayerPrefs.GetInt("NestraHelpSeen", 0) == 0;
+                PlayerPrefs.SetInt("NestraHelpSeen", 1);
+                PlayerPrefs.Save();
+            }
+            catch (System.Exception)
+            {
+                helpVisible = true;
+            }
             anchor = new GameObject("HUD Anchor").transform;
             anchor.SetParent(transform, false);
             chip = new Panel(this, "Status Chip", new Vector2(1f, 1f));
@@ -122,12 +133,17 @@ namespace MemoryRoom
 
         private void UpdateChip()
         {
+            if (helpVisible)
+            {
+                chip.SetVisible(false);
+                return;
+            }
             Color accent = StateColor(assistant.HudMode);
             var blocks = new List<Block>
             {
                 new("● " + assistant.HudMode, 0.034f, accent),
                 new(toolLine, 0.026f, Ink),
-                new(pointerLine + (helpVisible ? string.Empty : "   |   L-stick click: controls"), 0.021f, Muted)
+                new(pointerLine + (helpVisible ? string.Empty : "   |   Menu button: controls"), 0.021f, Muted)
             };
             chip.Layout(blocks, accent, 0.5f, 0.78f, 0.018f);
             chip.Place(anchor, new Vector3(0.62f, 0.36f, PanelDistance));
@@ -182,7 +198,7 @@ namespace MemoryRoom
                 new("B   delete the aimed object", 0.034f, Ink),
                 new("Left stick   move        Right stick   rotate", 0.034f, Ink),
                 new("Right stick click   pointer: head or hand", 0.034f, Ink),
-                new("Left stick click   close this panel", 0.03f, Muted)
+                new("Menu button or left stick click   show / hide this panel", 0.03f, Muted)
             };
             help.Layout(blocks, StateColor("READY"), 0.9f, 1.25f, 0.032f);
             help.Place(anchor, new Vector3(0f, 0.02f, PanelDistance));

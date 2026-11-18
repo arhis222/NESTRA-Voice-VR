@@ -292,7 +292,8 @@ namespace MemoryRoom
         private void UpdateHudToggles()
         {
             bool stickRight = ReadButton(rightDevice, CommonUsages.primary2DAxisClick) || Input.GetKey(KeyCode.P);
-            bool stickLeft = ReadButton(leftDevice, CommonUsages.primary2DAxisClick) || Input.GetKey(KeyCode.H);
+            bool stickLeft = ReadButton(leftDevice, CommonUsages.menuButton) ||
+                             ReadButton(leftDevice, CommonUsages.primary2DAxisClick) || Input.GetKey(KeyCode.H);
 
             if (stickRight && !previousStickRight) gazePointer = !gazePointer;
             if (stickLeft && !previousStickLeft && nestraHud != null)
