@@ -209,7 +209,7 @@ namespace MemoryRoom
             "LISTENING" => "Press Y again to stop",
             "THINKING" => "Working on it...",
             "PREVIEW" => "Left trigger  apply      Left grip  cancel",
-            "QUESTION" => "Look at the item and say “this one”      Left grip  cancel",
+            "QUESTION" => "Answer by voice (Y)      Left grip  cancel",
             _ => "Y  speak"
         };
 

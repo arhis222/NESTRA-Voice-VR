@@ -35,6 +35,12 @@ namespace MemoryRoom
         public NestraVector3 position;
         public NestraVector3 scale;
         public float rotationY;
+        // Planner context, computed from the snapshot when a request is sent (not stored for undo).
+        public float distance;
+        public string bearing;
+        public string region;
+        public string nearestId;
+        public float gazeAngle;
     }
 
     [Serializable]
@@ -55,6 +61,7 @@ namespace MemoryRoom
     {
         public string type;
         public string targetId;
+        public List<string> targetIds = new();
         public string targetKind;
         public string furnitureType;
         public string color;
@@ -292,10 +299,8 @@ namespace MemoryRoom
             requestInFlight = true;
             status = "Understanding the request…";
             NestraActionPlan plan = null;
-            string firstQuestion = LocalEnglishPlanner.ObviousAmbiguity(payload);
-            if (firstQuestion != null)
-                plan = LocalEnglishPlanner.Ask(firstQuestion);
-            else if (serverAvailable)
+            NestraContext.Enrich(payload.scene);
+            if (serverAvailable)
             {
                 byte[] body = Encoding.UTF8.GetBytes(JsonUtility.ToJson(payload));
                 using UnityWebRequest request = new(serverUrl.TrimEnd('/') + "/plan", "POST")
@@ -319,7 +324,7 @@ namespace MemoryRoom
             if (plan.responseType == "clarification")
             {
                 question = string.IsNullOrWhiteSpace(plan.assistantMessage)
-                    ? "Which item? Look at it and say this one." : plan.assistantMessage;
+                    ? "Which item do you mean? Describe it, for example the left chair." : plan.assistantMessage;
                 status = question;
                 yield break;
             }
@@ -442,7 +447,7 @@ namespace MemoryRoom
         {
             if (HasPending) CancelPreview();
             if (plan.actions.Count > 12 || plan.actions.Any(action => action == null ||
-                (action.type != "add" && FindTarget(action) == null)))
+                (action.type is not ("add" or "lighting") && FindTargets(action).Count == 0)))
             {
                 status = "The target is no longer available. Please select it again.";
                 return;
@@ -512,8 +517,17 @@ namespace MemoryRoom
         {
             if (action == null || string.IsNullOrWhiteSpace(action.type)) return;
             string type = action.type.Trim().ToLowerInvariant();
-            FurnitureMarker target = FindTarget(action);
+            if (type is "add" or "lighting")
+            {
+                ExecuteOn(action, type, null);
+                return;
+            }
+            foreach (FurnitureMarker item in FindTargets(action))
+                if (item != null) ExecuteOn(action, type, item);
+        }
 
+        private void ExecuteOn(NestraAction action, string type, FurnitureMarker target)
+        {
             switch (type)
             {
                 case "replace":
@@ -735,6 +749,18 @@ namespace MemoryRoom
             glow.color = currentLampColor;
             glow.intensity = currentLampIntensity;
             glow.shadows = LightShadows.None;
+        }
+
+        /// <summary>Every object an action applies to: targetIds plus targetId, without duplicates.</summary>
+        private List<FurnitureMarker> FindTargets(NestraAction action)
+        {
+            var ids = new List<string>();
+            if (!string.IsNullOrEmpty(action.targetId)) ids.Add(action.targetId);
+            if (action.targetIds != null)
+                foreach (string id in action.targetIds)
+                    if (!string.IsNullOrEmpty(id) && !ids.Contains(id)) ids.Add(id);
+            FurnitureMarker[] active = ActiveFurniture();
+            return ids.Select(id => active.FirstOrDefault(m => m.Id == id)).Where(m => m != null).ToList();
         }
 
         private FurnitureMarker FindTarget(NestraAction action)
@@ -984,6 +1010,61 @@ namespace MemoryRoom
         }
     }
 
+    /// <summary>
+    /// Adds spatial context to a scene snapshot so the planner can resolve "the left chair" or
+    /// "the lamp near the sofa" from the situation, without the user having to look at the target.
+    /// </summary>
+    internal static class NestraContext
+    {
+        internal static void Enrich(NestraSceneSnapshot scene)
+        {
+            if (scene == null || scene.playerPosition == null || scene.playerForward == null) return;
+            Vector3 eye = scene.playerPosition.ToVector3();
+            Vector3 gaze = scene.playerForward.ToVector3();
+            Vector3 forward = new(gaze.x, 0f, gaze.z);
+            forward = forward.sqrMagnitude < 0.0001f ? Vector3.forward : forward.normalized;
+
+            foreach (NestraSceneObject item in scene.objects)
+            {
+                Vector3 position = item.position.ToVector3();
+                Vector3 flat = new(position.x - eye.x, 0f, position.z - eye.z);
+                item.distance = Mathf.Round(flat.magnitude * 10f) / 10f;
+                item.bearing = Bearing(Vector3.SignedAngle(forward, flat, Vector3.up));
+                item.region = Region(position);
+                item.gazeAngle = Mathf.Round(Vector3.Angle(gaze, position + Vector3.up * 0.7f - eye));
+
+                NestraSceneObject nearest = null;
+                float best = float.MaxValue;
+                foreach (NestraSceneObject other in scene.objects)
+                {
+                    if (other == item) continue;
+                    float d = Vector3.Distance(position, other.position.ToVector3());
+                    if (d < best) { best = d; nearest = other; }
+                }
+                item.nearestId = nearest?.id ?? string.Empty;
+            }
+        }
+
+        private static string Bearing(float signedAngle)
+        {
+            float a = signedAngle;
+            if (Mathf.Abs(a) < 22.5f) return "front";
+            if (Mathf.Abs(a) > 157.5f) return "behind";
+            string side = a > 0f ? "right" : "left";
+            if (Mathf.Abs(a) < 67.5f) return "front-" + side;
+            if (Mathf.Abs(a) < 112.5f) return side;
+            return "behind-" + side;
+        }
+
+        // The room is 8 x 8 m; the player enters at the near (low z) side. Regions use room axes.
+        private static string Region(Vector3 p)
+        {
+            string depth = p.z < -1.3f ? "near" : p.z > 1.3f ? "far" : "middle";
+            string side = p.x < -1.3f ? "left" : p.x > 1.3f ? "right" : "center";
+            return depth == "middle" && side == "center" ? "center" : depth + "-" + side;
+        }
+    }
+
     internal static class LocalEnglishPlanner
     {
         private static readonly string[] Kinds = { "sofa", "couch", "table", "desk", "chair", "seat", "lamp", "light" };
@@ -995,20 +1076,6 @@ namespace MemoryRoom
         internal static NestraActionPlan Ask(string message) =>
             new() { responseType = "clarification", assistantMessage = message };
 
-        internal static string ObviousAmbiguity(NestraPlanRequest request)
-        {
-            if (request.turns.Count > 0) return null;
-            string text = request.command.Trim().TrimEnd('.', '?', '!').ToLowerInvariant();
-            // Leave descriptive phrases and compound requests to the planner.
-            Match match = Regex.Match(text,
-                @"^(?:please\s+)?(?:move|rotate|remove|delete|recolor|scale|replace|change|make)\s+(?:the\s+)?(sofa|couch|table|desk|chair|seat|lamp|light)(?:\s+(?:closer|left|right|blue|red|bigger|smaller))?$");
-            if (!match.Success) return null;
-            string kind = NormalizeKind(match.Groups[1].Value);
-            var matches = request.scene.objects.Where(o => o.kind == kind).ToList();
-            if (matches.Count < 2 || matches.Any(o => o.id == request.scene.gazeTargetId)) return null;
-            return $"Which {kind}? Look at it and say this one.";
-        }
-
         internal static NestraActionPlan CreatePlan(NestraPlanRequest request)
         {
             var result = new NestraActionPlan();
@@ -1018,7 +1085,7 @@ namespace MemoryRoom
             var selected = scene.objects.Find(o => o.id == selectedId);
             if (turn != null && (selected == null ||
                 !Regex.IsMatch(turn.answer.Trim(), @"^(this( one)?|that( one)?|it)[.!?]?$", RegexOptions.IgnoreCase)))
-                return Ask("Offline: look at the item and say this one, or cancel.");
+                return Ask("Offline: please say the full request again (for example, make the left chair blue), or cancel.");
 
             foreach (string clause in Regex.Split(request.command.ToLowerInvariant(), @"\s*(?:,\s*(?:and\s+)?|\band then\b|\band\b(?=\s*(?:add|place|remove|delete|move|rotate|replace|change|make|scale|recolor)\b))\s*"))
             {
@@ -1066,45 +1133,83 @@ namespace MemoryRoom
                     kind = NormalizeKind(Kinds.FirstOrDefault(k => Has(parts[0], k)) ?? "");
                     replacement = parts.Length > 1 ? NormalizeKind(Kinds.FirstOrDefault(k => Has(parts[1], k)) ?? kind) : kind;
                 }
-                var matches = scene.objects.Where(o => o.kind == kind).ToList();
-                var target = selected != null && (kind == "" || selected.kind == kind) ? selected
-                    : matches.Count == 1 ? matches[0] : null;
-                if (target == null)
-                {
-                    if (kind != "" && matches.Count == 0)
-                        return new NestraActionPlan { assistantMessage = $"There is no {kind} in the room." };
-                    return Ask($"Which {(kind == "" ? "item" : kind)}? Look at it and say this one.");
-                }
+                List<NestraSceneObject> targets = ResolveTargets(scene, kind, clause, selected);
+                if (targets == null)
+                    return new NestraActionPlan { assistantMessage = $"There is no {(kind == "" ? "item" : kind)} in the room." };
                 int previousCount = result.actions.Count;
-                if (Has(clause, "remove") || Has(clause, "delete"))
-                    result.actions.Add(new NestraAction { type = "remove", targetId = target.id });
-                else if (replace)
-                    result.actions.Add(new NestraAction { type = "replace", targetId = target.id,
-                        furnitureType = replacement == "" ? target.kind : replacement, color = color, scaleFactor = size });
-                else
+                foreach (NestraSceneObject target in targets)
                 {
-                    if (color != "") result.actions.Add(new NestraAction { type = "recolor", targetId = target.id, color = color });
-                    if (size != 1f) result.actions.Add(new NestraAction { type = "scale", targetId = target.id, scaleFactor = size });
-                    if (Has(clause, "rotate")) result.actions.Add(new NestraAction {
-                        type = "rotate", targetId = target.id, rotationY = target.rotationY + (Has(clause, "left") ? -45f : 45f) });
-                    if (Has(clause, "move") || Has(clause, "closer"))
+                    if (Has(clause, "remove") || Has(clause, "delete"))
+                        result.actions.Add(new NestraAction { type = "remove", targetId = target.id });
+                    else if (replace)
+                        result.actions.Add(new NestraAction { type = "replace", targetId = target.id,
+                            furnitureType = replacement == "" ? target.kind : replacement, color = color, scaleFactor = size });
+                    else
                     {
-                        Vector3 direction = scene.playerForward.ToVector3();
-                        direction.y = 0;
-                        direction.Normalize();
-                        if (Has(clause, "closer")) direction = Vector3.ProjectOnPlane(
-                            scene.playerPosition.ToVector3() - target.position.ToVector3(), Vector3.up).normalized;
-                        else if (Has(clause, "right")) direction = Vector3.Cross(Vector3.up, direction);
-                        else if (Has(clause, "left")) direction = Vector3.Cross(direction, Vector3.up);
-                        else if (!Has(clause, "forward") && !Regex.IsMatch(clause.Trim(), @"^move (the |this )?(lamp|chair|sofa|table|item|one|it)$")) return Unsupported();
-                        result.actions.Add(new NestraAction { type = "move", targetId = target.id,
-                            positionMode = "relative", x = direction.x * 0.45f, z = direction.z * 0.45f });
+                        if (color != "") result.actions.Add(new NestraAction { type = "recolor", targetId = target.id, color = color });
+                        if (size != 1f) result.actions.Add(new NestraAction { type = "scale", targetId = target.id, scaleFactor = size });
+                        if (Has(clause, "rotate")) result.actions.Add(new NestraAction {
+                            type = "rotate", targetId = target.id, rotationY = target.rotationY + (Has(clause, "left") ? -45f : 45f) });
+                        if (Has(clause, "move") || Has(clause, "closer"))
+                        {
+                            Vector3 direction = scene.playerForward.ToVector3();
+                            direction.y = 0;
+                            direction.Normalize();
+                            if (Has(clause, "closer")) direction = Vector3.ProjectOnPlane(
+                                scene.playerPosition.ToVector3() - target.position.ToVector3(), Vector3.up).normalized;
+                            else if (Has(clause, "right")) direction = Vector3.Cross(Vector3.up, direction);
+                            else if (Has(clause, "left")) direction = Vector3.Cross(direction, Vector3.up);
+                            else if (!Has(clause, "forward") && !Regex.IsMatch(clause.Trim(), @"^move (the |this )?(lamp|chair|sofa|table|item|one|it)$")) return Unsupported();
+                            result.actions.Add(new NestraAction { type = "move", targetId = target.id,
+                                positionMode = "relative", x = direction.x * 0.45f, z = direction.z * 0.45f });
+                        }
                     }
                 }
                 if (result.actions.Count == previousCount) return Unsupported();
             }
             result.assistantMessage = $"Offline preview: {result.actions.Count} proposed action(s).";
             return result;
+        }
+
+        private static readonly Regex PluralKind = new(@"\b(?:sofa|couch|table|desk|chair|seat|lamp|light)s\b|\b(?:all|both|every|each)\b");
+
+        /// <summary>
+        /// Picks the objects a clause refers to without asking the user to look at anything:
+        /// all of a kind for plurals, descriptors (closest, left...), then gaze, then proximity.
+        /// </summary>
+        private static List<NestraSceneObject> ResolveTargets(NestraSceneSnapshot scene, string kind, string clause, NestraSceneObject selected)
+        {
+            NestraContext.Enrich(scene);
+            List<NestraSceneObject> candidates = kind == "" ? scene.objects.ToList() : scene.objects.Where(o => o.kind == kind).ToList();
+            if (candidates.Count == 0) return null;
+            if (candidates.Count == 1) return candidates;
+            if (kind != "" && PluralKind.IsMatch(clause)) return candidates;
+
+            Match descriptor = Regex.Match(clause, @"\b(closest|nearest|farthest|furthest|left|right|front|back)\s+(?:sofa|couch|table|desk|chair|seat|lamp|light)\b");
+            if (descriptor.Success)
+            {
+                string word = descriptor.Groups[1].Value;
+                Vector3 forward = scene.playerForward.ToVector3();
+                forward.y = 0f;
+                Vector3 player = scene.playerPosition.ToVector3();
+                float Side(NestraSceneObject o) => Vector3.Dot(Vector3.Cross(Vector3.up, forward.normalized), o.position.ToVector3() - player);
+                float Ahead(NestraSceneObject o) => Vector3.Dot(forward.normalized, o.position.ToVector3() - player);
+                return new List<NestraSceneObject>
+                {
+                    word switch
+                    {
+                        "closest" or "nearest" => candidates.OrderBy(o => o.distance).First(),
+                        "farthest" or "furthest" => candidates.OrderByDescending(o => o.distance).First(),
+                        "left" => candidates.OrderBy(Side).First(),
+                        "right" => candidates.OrderByDescending(Side).First(),
+                        "front" => candidates.OrderByDescending(Ahead).First(),
+                        _ => candidates.OrderBy(Ahead).First()
+                    }
+                };
+            }
+
+            if (selected != null && candidates.Contains(selected)) return new List<NestraSceneObject> { selected };
+            return new List<NestraSceneObject> { candidates.OrderBy(o => o.gazeAngle > 40f ? 1000f + o.distance : o.gazeAngle).First() };
         }
 
         private static NestraActionPlan Unsupported() =>

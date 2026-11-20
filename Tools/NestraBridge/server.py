@@ -44,6 +44,7 @@ ACTION_SCHEMA = {
                 "properties": {
                     "type": {"type": "string", "enum": ["replace", "move", "rotate", "scale", "recolor", "add", "remove", "lighting"]},
                     "targetId": {"type": "string"},
+                    "targetIds": {"type": "array", "maxItems": 12, "items": {"type": "string"}},
                     "targetKind": {"type": "string", "enum": ["", "sofa", "table", "chair", "lamp"]},
                     "furnitureType": {"type": "string", "enum": ["", "sofa", "table", "chair", "lamp"]},
                     "color": {"type": "string", "enum": ["", "blue", "navy", "red", "orange", "yellow", "green", "white", "black", "grey", "beige", "brown", "pink", "purple"]},
@@ -59,7 +60,7 @@ ACTION_SCHEMA = {
                     "lightPreset": {"type": "string", "enum": ["", "warm", "cool", "neutral", "dim", "bright"]},
                     "lightIntensity": {"type": "number", "minimum": 0.3, "maximum": 1.6},
                 },
-                "required": ["type", "targetId", "targetKind", "furnitureType", "color", "scaleFactor", "positionMode", "x", "z", "rotationY", "quantity",
+                "required": ["type", "targetId", "targetIds", "targetKind", "furnitureType", "color", "scaleFactor", "positionMode", "x", "z", "rotationY", "quantity",
                              "relation", "referenceId", "referenceId2", "lightPreset", "lightIntensity"],
             },
         },
@@ -71,12 +72,26 @@ ACTION_SCHEMA = {
 SYSTEM_PROMPT = """You are the NESTRA Voice planner for a VR interior-design application.
 Convert an English request into a small, safe list of scene actions.
 Use only object IDs and furniture kinds present in the scene unless the user asks to add an item.
-Resolve "this" or an omitted target with gazeTargetId when possible.
-For an ambiguous target ask a short specific question with responseType clarification and empty actions.
-Keep the original request and use supplied conversation turns to interpret follow-up answers.
-A selected object ID in a turn is relevant when the answer points to it. Respect explicitly named targets.
-For each non-add action supply the exact existing targetId. When two objects match a singular request
-and the user has not distinguished one by gaze, description or reply, ask which one.
+Each scene object has: id, kind, color, position, distance (metres from the player), bearing (direction
+relative to where the player faces: front, front-left, left, behind...), region (place in the room, for example
+far-left or near-right; the player enters at the near side), nearestId (its closest neighbour) and gazeAngle
+(degrees between the player's gaze and the object; small means the player is looking at it).
+gazeTargetId is the object the player is looking at, when there is one.
+The user must NEVER have to look at an object to change it. Resolve targets from the situation, in this order:
+1. Explicit descriptors in the request: kind, colour, side or region ("the left chair", "the lamp in the far corner",
+   "the closest table", "the chair next to the sofa").
+2. The conversation turns and any selected object ID in them.
+3. The deictic words "this" or "that": the object with the smallest gazeAngle (below about 35 degrees), else gazeTargetId.
+4. For an unspecified singular object, the most plausible candidate by gazeAngle, then by distance.
+When several candidates remain, choose the most plausible one and say which one you chose in assistantMessage
+(for example "the chair on your left"). The user sees a preview and can confirm or cancel, so a reasonable guess is
+better than a question. Use responseType clarification only when nothing in the scene plausibly matches
+(for example the kind does not exist) or the request is too vague to act on, and never ask the user to look at something.
+Several objects at once: when the request uses a plural, all, both, every, each, a group ("the chairs", "all the
+lamps", "everything") or lists several objects, put every affected object's ID in targetIds (and the first one in
+targetId). One action may recolor, scale, rotate, move or remove many objects. Use separate actions when the change
+differs per object. Keep the original request and use supplied conversation turns to interpret follow-up answers.
+For each non-add, non-lighting action supply existing IDs only. For add and lighting actions use targetIds [] and targetId "".
 For a plan return responseType plan with all requested actions. User-relative directions use playerForward
 and playerPosition. If a request cannot be fulfilled, ask for a supported alternative.
 Never generate code. Never use actions outside the schema.
@@ -94,7 +109,7 @@ the user states a level. You may combine one lighting action with at most two fu
 (for example one extra lamp placed near the sofa). For an abstract goal such as "make this room comfortable for
 watching a movie" propose a short coherent plan (orient seating toward the table, dim lighting) and describe it
 in assistantMessage so the user can confirm it.
-For every non-lighting, non-relation action set relation to an empty string, referenceId and referenceId2 to empty
+For every action without a relation set relation to an empty string, referenceId and referenceId2 to empty
 strings, lightPreset to an empty string and lightIntensity to 1.0.
 """
 
@@ -148,24 +163,14 @@ def create_plan(command: str, scene: dict, turns: list | None = None) -> dict:
         raise ValueError("Expected a nonempty plan")
     else:
         existing = {item["id"] for item in scene.get("objects", [])}
-        # Bind simple deictic requests to the ID captured during speech.
-        # Each clause in a multi-object request may have a different target.
-        pointing = bool(re.fullmatch(
-            r"(?:please )?(?:make|move|rotate|scale|recolor|remove|delete) (?:this(?: one)?|it|that(?: one)?)(?: (?:blue|red|green|bigger|smaller|closer|left|right))?[.!?]?",
-            command.strip(), re.I))
-        selected = scene.get("gazeTargetId")
-        if turns and re.fullmatch(r"(?:this|that)(?: one)?[.!?]?", turns[-1]["answer"].strip(), re.I):
-            selected = turns[-1].get("selectedId")
-            if re.fullmatch(r"(?:please )?(?:move|rotate|remove|delete|recolor|scale) the (?:lamp|chair|table|sofa)[.!?]?", command.strip(), re.I):
-                pointing = True
-        if pointing and (selected not in existing or any(a["type"] == "add" or a["targetId"] != selected for a in actions)):
-            return {"responseType": "clarification", "assistantMessage": "Which item? Look at it and say this one.", "actions": []}
         for action in actions:
-            if action["type"] not in ("add", "lighting") and action["targetId"] not in existing:
-                return {"responseType": "clarification", "assistantMessage": "Which item should I change? Look at it and say this one.", "actions": []}
+            if action["type"] not in ("add", "lighting"):
+                ids = [i for i in ([action.get("targetId", "")] + list(action.get("targetIds", []))) if i]
+                if not ids or any(i not in existing for i in ids):
+                    return {"responseType": "clarification", "assistantMessage": "I could not tell which object you mean. Describe it, for example the left chair or the lamp near the sofa.", "actions": []}
             for key in ("referenceId", "referenceId2"):
                 if action.get(key) and action[key] not in existing:
-                    return {"responseType": "clarification", "assistantMessage": "Which object do you mean? Look at it and say this one.", "actions": []}
+                    return {"responseType": "clarification", "assistantMessage": "I could not tell which reference object you mean. Describe it, for example the sofa.", "actions": []}
             if action.get("relation") == "between" and not (action.get("referenceId") and action.get("referenceId2")):
                 return {"responseType": "clarification", "assistantMessage": "Between which two objects?", "actions": []}
     return plan
@@ -270,7 +275,7 @@ def self_test() -> None:
         "assistantMessage": "Preview ready.",
         "responseType": "plan",
         "actions": [{
-            "type": "recolor", "targetId": "sofa-1", "targetKind": "sofa", "furnitureType": "",
+            "type": "recolor", "targetId": "sofa-1", "targetIds": ["sofa-1", "sofa-2"], "targetKind": "sofa", "furnitureType": "",
             "color": "blue", "scaleFactor": 1.0, "positionMode": "", "x": 0.0, "z": 0.0,
             "rotationY": 0.0, "quantity": 1, "relation": "", "referenceId": "", "referenceId2": "",
             "lightPreset": "", "lightIntensity": 1.0,
