@@ -173,6 +173,7 @@ namespace MemoryRoom
             EnsureDemoFurniture();
             ApplyLighting("neutral", 1f);
             StartCoroutine(RequestMicrophonePermission());
+            StartCoroutine(RunLaunchCommand());
             StartCoroutine(CheckServer());
         }
 
@@ -454,6 +455,28 @@ namespace MemoryRoom
             healthKnown = true;
         }
 
+        /// <summary>
+        /// Developer hook: <c>adb shell am start ... -e nestra_command "make the sofa red"</c> submits
+        /// that command a few seconds after launch, which makes the preview flow testable without speaking.
+        /// </summary>
+        private IEnumerator RunLaunchCommand()
+        {
+            string command = null;
+#if UNITY_ANDROID && !UNITY_EDITOR
+            try
+            {
+                using var player = new AndroidJavaClass("com.unity3d.player.UnityPlayer");
+                using var activity = player.GetStatic<AndroidJavaObject>("currentActivity");
+                using var intent = activity.Call<AndroidJavaObject>("getIntent");
+                command = intent.Call<string>("getStringExtra", "nestra_command");
+            }
+            catch (Exception) { command = null; }
+#endif
+            if (string.IsNullOrWhiteSpace(command)) yield break;
+            yield return new WaitForSecondsRealtime(5f);
+            SubmitCommand(command);
+        }
+
         private IEnumerator RequestMicrophonePermission()
         {
 #if UNITY_ANDROID
@@ -479,7 +502,7 @@ namespace MemoryRoom
             ValidateSceneLayout();
 
             pendingAfter = CaptureScene();
-            TintFurnitureForPreview();
+            StylePreview();
             status = string.IsNullOrWhiteSpace(plan.assistantMessage)
                 ? "Preview ready. Pull the left trigger to confirm or squeeze the left grip to cancel."
                 : plan.assistantMessage + "  Confirm with the left trigger or cancel with the left grip.";
@@ -494,6 +517,7 @@ namespace MemoryRoom
                 status = "There is no preview to confirm.";
                 return;
             }
+            ClearPreviewOverlay();
             undoSnapshot = pendingBefore;
             RestoreSnapshot(pendingAfter);
             pendingBefore = null;
@@ -509,6 +533,7 @@ namespace MemoryRoom
                 status = "There is no preview to cancel.";
                 return;
             }
+            ClearPreviewOverlay();
             RestoreSnapshot(pendingBefore);
             pendingBefore = null;
             pendingAfter = null;
@@ -905,16 +930,96 @@ namespace MemoryRoom
                 renderer.material = MakeMaterial(color, colorName + " Material");
         }
 
-        private void TintFurnitureForPreview()
+        // ----- Preview styling -----
+
+        private Transform previewOverlay;
+        private static readonly Color AddRim = new(0.37f, 0.9f, 0.66f, 1f);
+        private static readonly Color RemoveRim = new(1f, 0.42f, 0.42f, 1f);
+        private static readonly Color BeforeRim = new(0.7f, 0.76f, 0.85f, 0.6f);
+
+        private void ClearPreviewOverlay()
         {
-            Color tint = new(0.20f, 0.92f, 0.55f);
-            foreach (FurnitureMarker marker in ActiveFurniture().Where(item => {
-                var before = pendingBefore.objects.Find(o => o.id == item.Id);
-                var after = pendingAfter.objects.Find(o => o.id == item.Id);
-                return before == null || JsonUtility.ToJson(before) != JsonUtility.ToJson(after);
-            }))
-                foreach (Renderer renderer in marker.GetComponentsInChildren<Renderer>())
-                    renderer.material = MakeMaterial(Color.Lerp(renderer.material.color, tint, 0.38f), "Preview Material");
+            if (previewOverlay == null) return;
+            Destroy(previewOverlay.gameObject);
+            previewOverlay = null;
+        }
+
+        /// <summary>
+        /// Shows the proposed result as translucent pieces in their real colours with a soft rim,
+        /// the previous position of moved pieces as a faint ghost joined by a line, and pieces
+        /// that will disappear in red. Nothing is tinted, so the true look of the change is visible.
+        /// </summary>
+        private void StylePreview()
+        {
+            ClearPreviewOverlay();
+            previewOverlay = new GameObject("Preview Overlay").transform;
+
+            var changed = new List<(FurnitureMarker marker, NestraSceneObject before, bool added)>();
+            foreach (FurnitureMarker marker in ActiveFurniture())
+            {
+                NestraSceneObject before = pendingBefore.objects.Find(o => o.id == marker.Id);
+                NestraSceneObject after = pendingAfter.objects.Find(o => o.id == marker.Id);
+                if (before == null) changed.Add((marker, null, true));
+                else if (JsonUtility.ToJson(before) != JsonUtility.ToJson(after)) changed.Add((marker, before, false));
+            }
+
+            foreach (var entry in changed)
+            {
+                MakeGhost(entry.marker.gameObject, 0.62f, AddRim);
+                if (entry.before == null) continue;
+                Vector3 oldPosition = entry.before.position.ToVector3();
+                Vector3 newPosition = entry.marker.transform.position;
+                if (Vector3.Distance(oldPosition, newPosition) > 0.08f)
+                {
+                    BuildGhostFrom(entry.before, 0.2f, BeforeRim);
+                    DrawMoveLine(oldPosition, newPosition);
+                }
+            }
+
+            foreach (NestraSceneObject gone in pendingBefore.objects)
+                if (pendingAfter.objects.Find(o => o.id == gone.id) == null)
+                    BuildGhostFrom(gone, 0.5f, RemoveRim);
+        }
+
+        private void MakeGhost(GameObject root, float alpha, Color rim)
+        {
+            Shader ghost = Resources.Load<Shader>("NestraGhost");
+            if (ghost == null) return;
+            foreach (Renderer renderer in root.GetComponentsInChildren<Renderer>())
+            {
+                Color baseColor = renderer.sharedMaterial != null ? renderer.sharedMaterial.color : Color.white;
+                var material = new Material(ghost) { name = "Preview Ghost", color = new Color(baseColor.r, baseColor.g, baseColor.b, alpha) };
+                material.SetColor("_RimColor", rim);
+                renderer.sharedMaterial = material;
+            }
+        }
+
+        private void BuildGhostFrom(NestraSceneObject state, float alpha, Color rim)
+        {
+            GameObject ghost = CreateFurniture(state.kind, state.color, "preview-ghost");
+            // Make it purely visual: no marker (so it is never selected or saved), no colliders, no lamp light.
+            DestroyImmediate(ghost.GetComponent<FurnitureMarker>());
+            foreach (Collider collider in ghost.GetComponentsInChildren<Collider>()) DestroyImmediate(collider);
+            foreach (Light light in ghost.GetComponentsInChildren<Light>()) DestroyImmediate(light.gameObject);
+            ghost.transform.SetParent(previewOverlay, false);
+            ghost.transform.SetPositionAndRotation(state.position.ToVector3(), Quaternion.Euler(0f, state.rotationY, 0f));
+            ghost.transform.localScale = state.scale.ToVector3();
+            MakeGhost(ghost, alpha, rim);
+        }
+
+        private void DrawMoveLine(Vector3 from, Vector3 to)
+        {
+            var go = new GameObject("Move Path");
+            go.transform.SetParent(previewOverlay, false);
+            var line = go.AddComponent<LineRenderer>();
+            Shader unlit = Resources.Load<Shader>("NestraRuntimeColor") ?? Shader.Find("Unlit/Color");
+            line.material = new Material(unlit) { color = AddRim };
+            line.positionCount = 2;
+            line.useWorldSpace = true;
+            line.startWidth = 0.02f;
+            line.endWidth = 0.008f;
+            line.SetPosition(0, from + Vector3.up * 0.04f);
+            line.SetPosition(1, to + Vector3.up * 0.04f);
         }
 
         private void ValidateSceneLayout()
