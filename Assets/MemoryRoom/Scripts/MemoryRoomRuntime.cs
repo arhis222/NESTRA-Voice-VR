@@ -117,7 +117,7 @@ namespace MemoryRoom
             floorMaterial = MakeMaterial(new Color(0.56f, 0.42f, 0.3f), "Floor Material");
             ceilingMaterial = MakeMaterial(new Color(0.96f, 0.96f, 0.95f), "Ceiling Material");
             trimMaterial = MakeMaterial(new Color(0.97f, 0.96f, 0.93f), "Trim Material");
-            accentMaterial = MakeMaterial(new Color(0.16f, 0.72f, 0.82f), "Accent Material");
+            accentMaterial = MakeUnlitMaterial(new Color(0.2f, 0.82f, 0.95f), "Accent Material");
             previewMaterial = MakeMaterial(new Color(0.22f, 0.86f, 0.55f, 0.42f), "Preview Material");
             previewMaterial.SetFloat("_Surface", 1f);
             previewMaterial.color = new Color(0.22f, 0.86f, 0.55f, 0.42f);
@@ -627,14 +627,19 @@ namespace MemoryRoom
 
         private void AddPaintPoint()
         {
-            Vector3 point = gazePointer
-                ? playerCamera.transform.position + playerCamera.transform.forward * 0.6f
-                : rightController.position + rightController.forward * 0.12f;
+            // Paint on the surface the pointer hits (slightly lifted to avoid z-fighting), or in the
+            // air at a comfortable distance when nothing is hit.
+            Ray aim = AimRay;
+            Vector3 point = Physics.Raycast(aim, out RaycastHit paintHit, RayLength)
+                ? paintHit.point + paintHit.normal * 0.012f
+                : aim.GetPoint(1.2f);
             if (activeStroke == null)
             {
                 GameObject stroke = new("Paint Stroke");
                 activeStroke = stroke.AddComponent<LineRenderer>();
-                activeStroke.material = MakeMaterial(new Color(1f, 0.28f, 0.18f), "Paint");
+                activeStroke.material = MakeUnlitMaterial(new Color(1f, 0.28f, 0.18f), "Paint");
+                activeStroke.numCapVertices = 6;
+                activeStroke.numCornerVertices = 4;
                 activeStroke.startWidth = 0.025f;
                 activeStroke.endWidth = 0.025f;
                 activeStroke.useWorldSpace = true;

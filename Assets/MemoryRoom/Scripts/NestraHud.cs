@@ -20,7 +20,7 @@ namespace MemoryRoom
 
         private static readonly Color Ink = new(0.96f, 0.97f, 0.99f);
         private static readonly Color Muted = new(0.62f, 0.68f, 0.76f);
-        private static readonly Color Glass = new(0.055f, 0.07f, 0.1f, 0.8f);
+        private static readonly Color Glass = new(0.055f, 0.07f, 0.1f, 0.9f);
 
         private Font font;
         private float unitsPerPixel = DefaultScale;
@@ -33,7 +33,8 @@ namespace MemoryRoom
         private Panel chip;
         private Panel card;
         private Panel help;
-        private bool helpVisible;
+        private int helpPage;   // 0 closed, 1 controls, 2 voice commands
+        private bool helpVisible => helpPage > 0;
         private string toolLine = string.Empty;
         private string pointerLine = string.Empty;
 
@@ -59,8 +60,8 @@ namespace MemoryRoom
 
         public bool ToggleHelp()
         {
-            helpVisible = !helpVisible;
-            helpAutoHideAt = 0f; // A manual toggle cancels the first-launch auto-hide.
+            helpPage = (helpPage + 1) % 3;   // controls -> voice commands -> closed
+            helpAutoHideAt = 0f;              // A manual toggle cancels the first-launch auto-hide.
             return helpVisible;
         }
 
@@ -71,14 +72,14 @@ namespace MemoryRoom
             // First launch: show the controls once so new users see them without hunting for a button.
             try
             {
-                helpVisible = PlayerPrefs.GetInt("NestraHelpSeen", 0) == 0;
+                helpPage = PlayerPrefs.GetInt("NestraHelpSeen", 0) == 0 ? 1 : 0;
                 if (helpVisible) helpAutoHideAt = Time.unscaledTime + HelpAutoHideSeconds;
                 PlayerPrefs.SetInt("NestraHelpSeen", 1);
                 PlayerPrefs.Save();
             }
             catch (System.Exception)
             {
-                helpVisible = true;
+                helpPage = 1;
             }
             anchor = new GameObject("HUD Anchor").transform;
             anchor.SetParent(transform, false);
@@ -128,7 +129,7 @@ namespace MemoryRoom
                 return;
             }
 
-            if (helpVisible && helpAutoHideAt > 0f && Time.unscaledTime > helpAutoHideAt) helpVisible = false;
+            if (helpVisible && helpAutoHideAt > 0f && Time.unscaledTime > helpAutoHideAt) helpPage = 0;
 
             UpdateChip();
             UpdateCard();
@@ -153,7 +154,7 @@ namespace MemoryRoom
             {
                 new("● " + assistant.HudMode, 0.034f, accent),
                 new(toolLine, 0.026f, Ink),
-                new(pointerLine + (helpVisible ? string.Empty : "   |   Menu button: controls"), 0.021f, Muted)
+                new(pointerLine + (helpVisible ? string.Empty : "   |   Menu: help"), 0.021f, Muted)
             };
             chip.Layout(blocks, accent, 0.5f, 0.78f, 0.018f);
             chip.Place(anchor, new Vector3(0.62f, 0.36f, PanelDistance));
@@ -197,21 +198,48 @@ namespace MemoryRoom
                 help.SetVisible(false);
                 return;
             }
-            var blocks = new List<Block>
+            Color accent = StateColor("READY");
+            List<Block> blocks;
+            if (helpPage == 1)
             {
-                new("CONTROLS", 0.024f, StateColor("READY")),
-                new("Y   speak to NESTRA", 0.03f, Ink),
-                new("Left trigger   apply the preview", 0.03f, Ink),
-                new("Left grip   cancel", 0.03f, Ink),
-                new("Right trigger   place or paint", 0.03f, Ink),
-                new("Right grip   grab furniture", 0.03f, Ink),
-                new("A   change tool        X   change item", 0.03f, Ink),
-                new("B   delete the aimed object", 0.03f, Ink),
-                new("Left stick   move        Right stick   rotate", 0.03f, Ink),
-                new("Right stick click   pointer: head or hand", 0.03f, Ink),
-                new("Menu button or left stick click   show / hide", 0.025f, Muted)
-            };
-            help.Layout(blocks, StateColor("READY"), 0.8f, 1.0f, 0.024f);
+                blocks = new List<Block>
+                {
+                    new("CONTROLS  (1/2)", 0.024f, accent),
+                    new("Y   speak to NESTRA", 0.028f, Ink),
+                    new("Left trigger   apply the preview", 0.028f, Ink),
+                    new("Left grip   cancel", 0.028f, Ink),
+                    new("Right trigger   use the tool", 0.028f, Ink),
+                    new("Right grip   grab furniture", 0.028f, Ink),
+                    new("B   delete the aimed object", 0.028f, Ink),
+                    new("A   change tool        X   change item", 0.028f, Ink),
+                    new("Left stick   move        Right stick   rotate", 0.028f, Ink),
+                    new("Right stick click   pointer: head or hand", 0.028f, Ink),
+                    new("TOOLS", 0.022f, accent),
+                    new("Furniture places items on the floor", 0.026f, Muted),
+                    new("Paint draws 3D strokes where you aim", 0.026f, Muted),
+                    new("Note pins a label on a surface", 0.026f, Muted),
+                    new("Menu button: next page, then close", 0.024f, Muted)
+                };
+            }
+            else
+            {
+                blocks = new List<Block>
+                {
+                    new("VOICE COMMANDS  (2/2)", 0.024f, accent),
+                    new("Press Y and speak naturally, in English:", 0.026f, Muted),
+                    new("\u2022 Make all the chairs blue", 0.028f, Ink),
+                    new("\u2022 Make the left chair red", 0.028f, Ink),
+                    new("\u2022 Add two lamps next to the sofa", 0.028f, Ink),
+                    new("\u2022 Move the closest table closer to the sofa", 0.028f, Ink),
+                    new("\u2022 Replace the chair with a bigger sofa", 0.028f, Ink),
+                    new("\u2022 Turn the sofa to face the table", 0.028f, Ink),
+                    new("\u2022 Make the room warmer  /  Dim the lights", 0.028f, Ink),
+                    new("\u2022 Remove the lamp near the window", 0.028f, Ink),
+                    new("Also: confirm, cancel, undo", 0.026f, Muted),
+                    new("Menu button: close", 0.024f, Muted)
+                };
+            }
+            help.Layout(blocks, accent, 0.85f, 1.05f, 0.02f);
             help.Place(anchor, new Vector3(0f, 0f, PanelDistance));
         }
 
