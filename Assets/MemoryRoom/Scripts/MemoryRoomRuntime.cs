@@ -62,7 +62,21 @@ namespace MemoryRoom
         private Transform rayReticle;
 
         private NestraHud nestraHud;
-        private bool gazePointer = true;
+        // Manual tools (place, paint, note, grab, delete) use the right controller's ray by default.
+        // Head gaze stays available as an optional, subtle pointer and always feeds the voice context.
+        private Material reticleMaterial;
+
+        // Hand ray comes from the controller's aim (pointer) pose; the head ray is always computed
+        // for the voice assistant and drawn faintly.
+        private static readonly InputFeatureUsage<Vector3> PointerPosition = new("PointerPosition");
+        private static readonly InputFeatureUsage<Quaternion> PointerRotation = new("PointerRotation");
+        private Vector3 aimPosition;
+        private Quaternion aimRotation = Quaternion.identity;
+        private bool hasAimPose;
+        private bool loggedUsages;
+        private bool showGaze = true;
+        private Transform gazeDot;
+        private Material gazeMaterial;
         private bool previousStickLeft;
         private bool previousStickRight;
         private NestraVoiceAssistant assistant;
@@ -96,6 +110,7 @@ namespace MemoryRoom
             if (assistant == null)
                 assistant = gameObject.AddComponent<NestraVoiceAssistant>();
             nestraHud = NestraHud.Create(playerCamera, assistant);
+            assistant.NoteTextHandler = HandleNoteText;
         }
 
         private void Update()
@@ -103,6 +118,7 @@ namespace MemoryRoom
             RefreshDevices();
             UpdateTrackedPoses();
             UpdateLocomotion();
+            UpdateRotation();
             UpdateToolSelection();
             UpdateHudToggles();
             UpdateRay();
@@ -309,7 +325,18 @@ namespace MemoryRoom
             GameObject dot = GameObject.CreatePrimitive(PrimitiveType.Sphere);
             dot.name = "Ray Reticle";
             Destroy(dot.GetComponent<Collider>());
-            dot.GetComponent<Renderer>().material = accentMaterial;
+            // Centre pointer: a small ring with a dot, placed where the head ray lands so it always
+            // appears in the middle of the view. The head ray itself is only used to know where you look.
+            GameObject pointer = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            pointer.name = "Centre Pointer";
+            Destroy(pointer.GetComponent<Collider>());
+            Shader overlay = Resources.Load<Shader>("NestraOverlay") ?? Shader.Find("Sprites/Default");
+            gazeMaterial = new Material(overlay) { mainTexture = MakePointerTexture(), color = new Color(1f, 1f, 1f, 0.6f), renderQueue = 3900 };
+            pointer.GetComponent<Renderer>().sharedMaterial = gazeMaterial;
+            gazeDot = pointer.transform;
+
+            reticleMaterial = new Material(accentMaterial);
+            dot.GetComponent<Renderer>().material = reticleMaterial;
             dot.transform.localScale = Vector3.one * 0.03f;
             rayReticle = dot.transform;
         }
@@ -329,11 +356,11 @@ namespace MemoryRoom
             return root;
         }
 
-        private Ray AimRay => gazePointer
-            ? new Ray(playerCamera.transform.position, playerCamera.transform.forward)
+        private Ray AimRay => hasAimPose
+            ? new Ray(aimPosition, aimRotation * Vector3.forward)
             : new Ray(rightController.position, rightController.forward);
 
-        private Transform GrabAnchor => gazePointer ? playerCamera.transform : rightController;
+        private Transform GrabAnchor => rightController;
 
         private void UpdateHudToggles()
         {
@@ -341,7 +368,7 @@ namespace MemoryRoom
             bool stickLeft = ReadButton(leftDevice, CommonUsages.menuButton) ||
                              ReadButton(leftDevice, CommonUsages.primary2DAxisClick) || Input.GetKey(KeyCode.H);
 
-            if (stickRight && !previousStickRight) gazePointer = !gazePointer;
+            if (stickRight && !previousStickRight) showGaze = !showGaze;
             if (stickLeft && !previousStickLeft && nestraHud != null)
                 nestraHud.ToggleHelp();
             previousStickRight = stickRight;
@@ -370,7 +397,85 @@ namespace MemoryRoom
             if (!right) PlaceHandOnHead(rightController, 1f);
             if (!left) PlaceHandOnHead(leftController, -1f);
 
+            UpdateAimPose(right);
             LogTrackingState(head, left, right);
+        }
+
+        /// <summary>
+        /// The grip pose points along the handle, not where the user aims. When the runtime exposes the
+        /// OpenXR aim (pointer) pose, use it for the ray; otherwise fall back to the grip pose.
+        /// </summary>
+        /// <summary>
+        /// The head ray tells the voice assistant where the user is looking. It is shown only as a small
+        /// pointer in the middle of the view (ring and dot), which turns green over a piece of furniture.
+        /// </summary>
+        private void UpdateGazeVisual()
+        {
+            if (gazeDot == null) return;
+            gazeDot.gameObject.SetActive(showGaze);
+            if (!showGaze) return;
+
+            Transform head = playerCamera.transform;
+            bool hit = Physics.Raycast(head.position, head.forward, out RaycastHit gazeHit, RayLength);
+            float distance = hit ? gazeHit.distance : 6f;
+            gazeDot.position = head.position + head.forward * Mathf.Max(0.3f, distance - 0.01f);
+            gazeDot.rotation = head.rotation;
+            // Constant apparent size, so it feels like a fixed crosshair at any distance.
+            gazeDot.localScale = Vector3.one * Mathf.Clamp(distance * 0.022f, 0.02f, 0.18f);
+
+            bool onFurniture = hit && gazeHit.collider.GetComponentInParent<FurnitureMarker>() != null;
+            gazeMaterial.color = onFurniture ? new Color(0.4f, 0.95f, 0.7f, 0.95f) : new Color(1f, 1f, 1f, 0.6f);
+        }
+
+        private static Texture2D MakePointerTexture()
+        {
+            const int size = 64;
+            var texture = new Texture2D(size, size, TextureFormat.RGBA32, false)
+            {
+                wrapMode = TextureWrapMode.Clamp,
+                filterMode = FilterMode.Bilinear,
+                name = "NESTRA Pointer"
+            };
+            float half = size * 0.5f;
+            for (int y = 0; y < size; y++)
+            {
+                for (int x = 0; x < size; x++)
+                {
+                    float r = new Vector2(x + 0.5f - half, y + 0.5f - half).magnitude / half;
+                    float ring = Mathf.Clamp01(0.5f - Mathf.Abs(r - 0.78f) / 0.07f + 0.5f * 0.0f);
+                    ring = Mathf.Clamp01(1f - Mathf.Abs(r - 0.78f) / 0.07f);
+                    float dot = Mathf.Clamp01((0.12f - r) / 0.04f);
+                    texture.SetPixel(x, y, new Color(1f, 1f, 1f, Mathf.Max(ring, dot)));
+                }
+            }
+            texture.Apply(false, true);
+            return texture;
+        }
+
+        private void UpdateAimPose(bool rightTracked)
+        {
+            hasAimPose = false;
+            if (!rightTracked || !rightDevice.isValid) return;
+
+            if (!loggedUsages)
+            {
+                loggedUsages = true;
+                var usages = new List<InputFeatureUsage>();
+                if (rightDevice.TryGetFeatureUsages(usages))
+                {
+                    var names = new List<string>();
+                    foreach (InputFeatureUsage usage in usages) names.Add(usage.name);
+                    Debug.Log("NESTRA right controller features: " + string.Join(", ", names));
+                }
+            }
+
+            if (rightDevice.TryGetFeatureValue(PointerPosition, out Vector3 position) &&
+                rightDevice.TryGetFeatureValue(PointerRotation, out Quaternion rotation))
+            {
+                aimPosition = rig.TransformPoint(position + Vector3.up * trackingHeightOffset);
+                aimRotation = rig.rotation * rotation;
+                hasAimPose = true;
+            }
         }
 
         private bool TryApplyPose(XRNode node, Transform target)
@@ -433,6 +538,72 @@ namespace MemoryRoom
             playerCamera.transform.localRotation = Quaternion.Euler(desktopPitch, desktopYaw, 0f);
         }
 
+        private float nextRotateLog;
+        private const float ObjectTurnSpeed = 110f;   // degrees per second at full stick
+        private const float ViewTurnSpeed = 80f;      // degrees per second at full stick
+
+        /// <summary>
+        /// Right stick left/right:
+        /// - while holding an object (grip), it rotates that object;
+        /// - with the left trigger held, it rotates the object you aim at, or the placement preview;
+        /// - otherwise it turns your view smoothly (proportional to how far you push).
+        /// </summary>
+        private void UpdateRotation()
+        {
+            Vector2 stick = Vector2.zero;
+            rightDevice.TryGetFeatureValue(CommonUsages.primary2DAxis, out stick);
+            // Dead zone with a smooth ramp so small drifts do nothing.
+            float x = Mathf.Abs(stick.x) < 0.15f ? 0f : Mathf.Sign(stick.x) * (Mathf.Abs(stick.x) - 0.15f) / 0.85f;
+            if (x == 0f) return;
+
+            // While the assistant shows a preview the left trigger means "apply", so it is not a modifier then.
+            bool previewPending = assistant != null && assistant.HudMode == "PREVIEW";
+            // Right grip held while a placement preview is showing makes the right stick rotate the preview.
+            bool rightGripHeld = ReadFloat(rightDevice, CommonUsages.grip) > 0.65f || Input.GetKey(KeyCode.G);
+            bool previewShowing = mode == ToolMode.Furniture && preview != null && preview.activeSelf;
+            // An object held in the right hand is also rotated by the stick.
+            bool rotateObject = grabbed != null || grabbedNote != null || (rightGripHeld && previewShowing) ||
+                                (!previewPending && ReadFloat(leftDevice, CommonUsages.trigger) > 0.5f);
+
+            if (rotateObject)
+            {
+                if (Time.unscaledTime >= nextRotateLog)
+                {
+                    nextRotateLog = Time.unscaledTime + 1f;
+                    Debug.Log($"NESTRA rotate: stick={x:F2} rightGrip={rightGripHeld} previewShowing={previewShowing} " +
+                              $"grabbed={(grabbed != null)} yaw={previewYaw:F0}");
+                }
+                RotateTarget(x * ObjectTurnSpeed * Time.deltaTime);
+                return;
+            }
+
+            rig.RotateAround(playerCamera.transform.position, Vector3.up, x * ViewTurnSpeed * Time.deltaTime);
+        }
+
+        private void RotateTarget(float degrees)
+        {
+            if (grabbed != null)
+            {
+                grabbed.transform.Rotate(Vector3.up, degrees, Space.World);
+                return;
+            }
+            if (grabbedNote != null)
+            {
+                noteRoll += degrees;   // turns the note on its own surface
+                return;
+            }
+            if (Physics.Raycast(AimRay, out RaycastHit hit, RayLength))
+            {
+                FurnitureMarker aimed = hit.collider.GetComponentInParent<FurnitureMarker>();
+                if (aimed != null && !aimed.IsTemplate)
+                {
+                    aimed.transform.Rotate(Vector3.up, degrees, Space.World);
+                    return;
+                }
+            }
+            if (preview != null && mode == ToolMode.Furniture) previewYaw += degrees;
+        }
+
         private void UpdateLocomotion()
         {
             Vector2 move = Vector2.zero;
@@ -470,11 +641,30 @@ namespace MemoryRoom
                 }
                 else if (mode == ToolMode.Note)
                 {
-                    noteIndex = (noteIndex + 1) % noteTemplates.Count;
+                    // On a note: cycle its text. Otherwise: choose the text of the next note to place.
+                    NoteMarker aimed = AimedNote();
+                    if (aimed != null)
+                    {
+                        int next = (noteTemplates.IndexOf(aimed.Text) + 1) % noteTemplates.Count;
+                        SetNoteText(aimed, noteTemplates[next]);
+                        lastNote = aimed;
+                        SendHaptic(rightDevice);
+                    }
+                    else noteIndex = (noteIndex + 1) % noteTemplates.Count;
                 }
             }
 
-            if (secondary && !previousSecondary)
+            // In Paint mode B is an eraser (hold to keep erasing); elsewhere it deletes the aimed object.
+            eraserActive = mode == ToolMode.Paint && secondary;
+            if (eraserActive)
+            {
+                if (Time.unscaledTime >= nextErase)
+                {
+                    nextErase = Time.unscaledTime + 0.1f;
+                    EraseStrokesNearAim();
+                }
+            }
+            else if (secondary && !previousSecondary)
                 DeleteAimedObject();
 
             previousPrimary = primary;
@@ -488,21 +678,34 @@ namespace MemoryRoom
             Vector3 end = ray.origin + ray.direction * RayLength;
             bool didHit = Physics.Raycast(ray, out RaycastHit hit, RayLength);
             if (didHit) end = hit.point;
-            // The gaze ray starts at the eyes; draw it from just below the view centre so the beam is visible.
-            Vector3 visualStart = gazePointer
-                ? ray.origin + ray.direction * 0.3f - playerCamera.transform.up * 0.12f
-                : ray.origin;
-            rightRay.SetPosition(0, visualStart);
+            rightRay.SetPosition(0, ray.origin);
             rightRay.SetPosition(1, end);
+
+            Color toolColor = mode switch
+            {
+                ToolMode.Paint => new Color(1f, 0.45f, 0.3f),
+                ToolMode.Note => new Color(1f, 0.85f, 0.3f),
+                _ => new Color(0.2f, 0.82f, 0.95f)
+            };
+            rightRay.startWidth = 0.006f;
+            rightRay.endWidth = 0.0024f;
+            rightRay.material.color = new Color(toolColor.r, toolColor.g, toolColor.b, 0.9f);
             if (rayReticle != null)
             {
                 rayReticle.gameObject.SetActive(didHit);
                 if (didHit)
                 {
                     rayReticle.position = end;
-                    rayReticle.localScale = Vector3.one * Mathf.Clamp(hit.distance * 0.012f, 0.02f, 0.08f);
+                    rayReticle.localScale = Vector3.one * (eraserActive
+                        ? EraserRadius(hit.distance) * 2f
+                        : Mathf.Clamp(hit.distance * 0.012f, 0.02f, 0.08f));
+                    reticleMaterial.color = eraserActive
+                        ? new Color(1f, 1f, 1f, 0.35f)
+                        : new Color(toolColor.r, toolColor.g, toolColor.b, 1f);
                 }
             }
+
+            UpdateGazeVisual();
 
             if (preview != null && mode == ToolMode.Furniture)
             {
@@ -517,10 +720,9 @@ namespace MemoryRoom
                     preview.SetActive(false);
                 }
 
-                Vector2 rotate = Vector2.zero;
-                rightDevice.TryGetFeatureValue(CommonUsages.primary2DAxis, out rotate);
+                // Controller rotation is handled in UpdateRotation (left trigger + right stick).
                 float keyboardRotation = (Input.GetKey(KeyCode.E) ? 1f : 0f) - (Input.GetKey(KeyCode.Q) ? 1f : 0f);
-                previewYaw += (rotate.x + keyboardRotation) * 90f * Time.deltaTime;
+                previewYaw += keyboardRotation * 90f * Time.deltaTime;
             }
         }
 
@@ -531,16 +733,11 @@ namespace MemoryRoom
             switch (mode)
             {
                 case ToolMode.Furniture:
-                    if (trigger && activeStroke == null && preview != null && preview.activeSelf)
-                    {
+                    // The trigger only places the piece where the preview is. It never rotates anything:
+                    // rotation is done with the right grip + right stick.
+                    if (trigger && !furnitureTriggerHeld && preview != null && preview.activeSelf)
                         PlaceFurniture();
-                        activeStroke = CreateSentinelStroke();
-                    }
-                    if (!trigger && activeStroke != null)
-                    {
-                        Destroy(activeStroke.gameObject);
-                        activeStroke = null;
-                    }
+                    furnitureTriggerHeld = trigger;
                     break;
 
                 case ToolMode.Paint:
@@ -563,6 +760,20 @@ namespace MemoryRoom
             }
         }
 
+        private NoteMarker grabbedNote;
+        private float noteRoll;
+
+        /// <summary>A grabbed note slides along whatever surface the pointer hits, staying flush with it.</summary>
+        private void FollowAimWithNote()
+        {
+            if (!Physics.Raycast(AimRay, out RaycastHit hit, RayLength)) return;
+            Vector3 up = Mathf.Abs(hit.normal.y) > 0.9f
+                ? Vector3.ProjectOnPlane(playerCamera.transform.forward, Vector3.up).normalized   // floor or ceiling
+                : Vector3.up;
+            grabbedNote.transform.position = hit.point + hit.normal * 0.02f;
+            grabbedNote.transform.rotation = Quaternion.LookRotation(-hit.normal, up) * Quaternion.Euler(0f, 0f, noteRoll);
+        }
+
         private void UpdateGrab()
         {
             bool grip = ReadFloat(rightDevice, CommonUsages.grip) > 0.65f || Input.GetKey(KeyCode.G);
@@ -579,9 +790,33 @@ namespace MemoryRoom
                         grabbed.transform.SetParent(GrabAnchor, true);
                         SendHaptic(rightDevice);
                     }
+                    else
+                    {
+                        NoteMarker note = hit.collider.GetComponentInParent<NoteMarker>();
+                        if (note != null)
+                        {
+                            grabbedNote = note;
+                            noteRoll = 0f;
+                            // The card must not block the ray that positions it.
+                            foreach (Collider collider in note.GetComponentsInChildren<Collider>()) collider.enabled = false;
+                            SendHaptic(rightDevice);
+                        }
+                    }
                 }
             }
-            else if (!grip && previousGrip && grabbed != null)
+
+            if (grabbedNote != null)
+            {
+                if (grip) FollowAimWithNote();
+                else
+                {
+                    foreach (Collider collider in grabbedNote.GetComponentsInChildren<Collider>()) collider.enabled = true;
+                    grabbedNote = null;
+                    SendHaptic(rightDevice, 0.2f, 0.04f);
+                }
+            }
+
+            if (!grip && previousGrip && grabbed != null)
             {
                 grabbed.transform.SetParent(grabbedOriginalParent, true);
                 Vector3 p = grabbed.transform.position;
@@ -595,6 +830,7 @@ namespace MemoryRoom
         private void SetMode(ToolMode newMode)
         {
             mode = newMode;
+            furnitureTriggerHeld = false;
             if (preview != null) Destroy(preview);
             preview = null;
             activeStroke = null;
@@ -610,6 +846,8 @@ namespace MemoryRoom
             foreach (Collider collider in preview.GetComponentsInChildren<Collider>()) collider.enabled = false;
             foreach (Renderer renderer in preview.GetComponentsInChildren<Renderer>()) renderer.material = previewMaterial;
         }
+
+        private bool furnitureTriggerHeld;
 
         private void PlaceFurniture()
         {
@@ -638,6 +876,7 @@ namespace MemoryRoom
                 GameObject stroke = new("Paint Stroke");
                 activeStroke = stroke.AddComponent<LineRenderer>();
                 activeStroke.material = MakeUnlitMaterial(new Color(1f, 0.28f, 0.18f), "Paint");
+                strokes.Add(activeStroke);
                 activeStroke.numCapVertices = 6;
                 activeStroke.numCornerVertices = 4;
                 activeStroke.startWidth = 0.025f;
@@ -660,26 +899,154 @@ namespace MemoryRoom
         {
             GameObject sentinel = new("Input Debounce");
             sentinel.hideFlags = HideFlags.HideInHierarchy;
-            return sentinel.AddComponent<LineRenderer>();
+            // It only marks "trigger already handled". A LineRenderer has two default points and no
+            // material, which is drawn as a large pink quad, so it must stay empty and disabled.
+            var line = sentinel.AddComponent<LineRenderer>();
+            line.positionCount = 0;
+            line.enabled = false;
+            return line;
         }
+
+        private const float NoteEm = 0.032f;
+        private NoteMarker lastNote;
+
+        private readonly List<LineRenderer> strokes = new();
+        private bool eraserActive;
+        private float nextErase;
+
+        /// <summary>Removes every paint stroke that passes close to the pointing ray.</summary>
+        private void EraseStrokesNearAim()
+        {
+            Ray ray = AimRay;
+            bool erased = false;
+            for (int i = strokes.Count - 1; i >= 0; i--)
+            {
+                LineRenderer stroke = strokes[i];
+                if (stroke == null) { strokes.RemoveAt(i); continue; }
+                if (stroke == activeStroke) continue;
+
+                var points = new Vector3[stroke.positionCount];
+                stroke.GetPositions(points);
+                foreach (Vector3 point in points)
+                {
+                    float along = Vector3.Dot(point - ray.origin, ray.direction);
+                    if (along < 0f) continue;
+                    float distance = Vector3.Distance(point, ray.origin + ray.direction * along);
+                    if (distance < EraserRadius(along))
+                    {
+                        Destroy(stroke.gameObject);
+                        strokes.RemoveAt(i);
+                        erased = true;
+                        break;
+                    }
+                }
+            }
+            if (erased) SendHaptic(rightDevice, 0.5f, 0.06f);
+        }
+
+        // A cone around the ray: forgiving up close and far away.
+        private static float EraserRadius(float distance) => 0.06f + 0.015f * distance;
 
         private void PlaceNote()
         {
             Ray ray = AimRay;
             if (!Physics.Raycast(ray, out RaycastHit hit, RayLength)) return;
-
-            var note = new GameObject("Spatial Note " + (++noteCounter));
-            note.transform.position = hit.point + hit.normal * 0.025f;
-            note.transform.rotation = Quaternion.LookRotation(-hit.normal, Vector3.up);
-            var marker = GameObject.CreatePrimitive(PrimitiveType.Cube);
-            marker.name = "Note Card";
-            marker.transform.SetParent(note.transform, false);
-            marker.transform.localScale = new Vector3(0.42f, 0.28f, 0.025f);
-            marker.GetComponent<Renderer>().material = MakeMaterial(new Color(1f, 0.82f, 0.2f), "Note Material");
-            CreateText("Note Text", note.transform, new Vector3(0f, 0f, -0.02f), 0.035f, Color.black,
-                TextAnchor.MiddleCenter, TextAlignment.Center).text = noteTemplates[noteIndex];
-            note.transform.Rotate(0f, 180f, 0f, Space.Self);
+            lastNote = CreateNote(hit.point, hit.normal, noteTemplates[noteIndex]);
             SendHaptic(rightDevice);
+        }
+
+        private NoteMarker CreateNote(Vector3 point, Vector3 normal, string text)
+        {
+            var note = new GameObject("Spatial Note " + (++noteCounter));
+            note.transform.position = point + normal * 0.02f;
+            // +Z points into the wall, so text placed on the -Z side is read from the front, not mirrored.
+            note.transform.rotation = Quaternion.LookRotation(-normal, Vector3.up);
+
+            var card = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            card.name = "Note Card";
+            card.transform.SetParent(note.transform, false);
+            card.GetComponent<Renderer>().material = MakeMaterial(new Color(1f, 0.85f, 0.35f), "Note Material");
+
+            TextMesh label = CreateText("Note Text", note.transform, Vector3.zero, 0.01f, new Color(0.14f, 0.1f, 0.04f),
+                TextAnchor.MiddleCenter, TextAlignment.Center);
+            var marker = note.AddComponent<NoteMarker>();
+            marker.Card = card.transform;
+            marker.Label = label;
+            SetNoteText(marker, text);
+            return marker;
+        }
+
+        /// <summary>Sets a note's text, wrapping it and resizing the card so it always fits.</summary>
+        private static void SetNoteText(NoteMarker note, string text)
+        {
+            text = string.IsNullOrWhiteSpace(text) ? "Note" : text.Trim();
+            note.Text = text;
+
+            const int maxChars = 20;
+            const int maxLines = 6;
+            var lines = new List<string>();
+            var current = new System.Text.StringBuilder();
+            foreach (string word in text.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            {
+                string piece = word;
+                while (piece.Length > maxChars)
+                {
+                    if (current.Length > 0) { lines.Add(current.ToString()); current.Clear(); }
+                    lines.Add(piece.Substring(0, maxChars));
+                    piece = piece.Substring(maxChars);
+                }
+                if (current.Length + piece.Length + (current.Length > 0 ? 1 : 0) > maxChars)
+                {
+                    lines.Add(current.ToString());
+                    current.Clear();
+                }
+                if (current.Length > 0) current.Append(' ');
+                current.Append(piece);
+            }
+            if (current.Length > 0) lines.Add(current.ToString());
+            if (lines.Count > maxLines)
+            {
+                lines = lines.GetRange(0, maxLines);
+                lines[maxLines - 1] = lines[maxLines - 1].TrimEnd().TrimEnd('.') + "...";
+            }
+
+            int longest = 0;
+            foreach (string line in lines) longest = Mathf.Max(longest, line.Length);
+            float width = Mathf.Clamp(longest * NoteEm * 0.55f + 0.08f, 0.24f, 0.5f);
+            float height = lines.Count * NoteEm * 1.25f + 0.07f;
+            note.Card.localScale = new Vector3(width, height, 0.02f);
+            note.Label.text = string.Join("\n", lines);
+            note.Label.fontSize = 48;
+            note.Label.characterSize = NoteEm / (48f * 0.1f);
+            note.Label.transform.localPosition = new Vector3(0f, 0f, -0.016f);
+        }
+
+        private NoteMarker AimedNote()
+        {
+            return Physics.Raycast(AimRay, out RaycastHit hit, RayLength) ? hit.collider.GetComponentInParent<NoteMarker>() : null;
+        }
+
+        /// <summary>Voice edit: "write call the electrician" sets the aimed note, or creates one with the Note tool.</summary>
+        private bool HandleNoteText(string text)
+        {
+            NoteMarker target = AimedNote();
+            if (target != null)
+            {
+                SetNoteText(target, text);
+                lastNote = target;
+                return true;
+            }
+            if (mode == ToolMode.Note && Physics.Raycast(AimRay, out RaycastHit hit, RayLength))
+            {
+                lastNote = CreateNote(hit.point, hit.normal, text);
+                return true;
+            }
+            if (lastNote != null)
+            {
+                SetNoteText(lastNote, text);
+                return true;
+            }
+            return false;
         }
 
         private void DeleteAimedObject()
@@ -693,9 +1060,10 @@ namespace MemoryRoom
                 SendHaptic(rightDevice, 0.65f, 0.12f);
                 return;
             }
-            if (hit.collider.transform.parent != null && hit.collider.transform.parent.name.StartsWith("Spatial Note"))
+            NoteMarker note = hit.collider.GetComponentInParent<NoteMarker>();
+            if (note != null)
             {
-                Destroy(hit.collider.transform.parent.gameObject);
+                Destroy(note.gameObject);
                 SendHaptic(rightDevice, 0.65f, 0.12f);
             }
         }
@@ -706,11 +1074,11 @@ namespace MemoryRoom
             string selection = mode switch
             {
                 ToolMode.Furniture => furnitureTemplates[furnitureIndex].name,
-                ToolMode.Paint => "Red 3D brush",
+                ToolMode.Paint => "Red brush  (B: eraser)",
                 ToolMode.Note => noteTemplates[noteIndex],
                 _ => string.Empty
             };
-            nestraHud.SetToolLine($"{mode}  -  {selection}", "Pointer: " + (gazePointer ? "Head" : "Hand"));
+            nestraHud.SetToolLine($"{mode}  -  {selection}", "Centre pointer: " + (showGaze ? "on" : "off"));
         }
 
         private static bool ReadButton(InputDevice device, InputFeatureUsage<bool> usage)
@@ -753,6 +1121,13 @@ namespace MemoryRoom
             text.alignment = alignment;
             return text;
         }
+    }
+
+    public sealed class NoteMarker : MonoBehaviour
+    {
+        public string Text;
+        public Transform Card;
+        public TextMesh Label;
     }
 
     public sealed class FurnitureMarker : MonoBehaviour

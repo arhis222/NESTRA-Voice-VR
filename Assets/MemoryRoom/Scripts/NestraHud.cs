@@ -208,16 +208,19 @@ namespace MemoryRoom
                     new("Y   speak to NESTRA", 0.028f, Ink),
                     new("Left trigger   apply the preview", 0.028f, Ink),
                     new("Left grip   cancel", 0.028f, Ink),
-                    new("Right trigger   use the tool", 0.028f, Ink),
-                    new("Right grip   grab furniture", 0.028f, Ink),
-                    new("B   delete the aimed object", 0.028f, Ink),
+                    new("Right trigger   use the tool (furniture: hold and aim to rotate)", 0.028f, Ink),
+                    new("Right grip   grab furniture or a note", 0.028f, Ink),
+                    new("B   delete aimed object  (Paint: eraser)", 0.028f, Ink),
                     new("A   change tool        X   change item", 0.028f, Ink),
-                    new("Left stick   move        Right stick   rotate", 0.028f, Ink),
-                    new("Right stick click   pointer: head or hand", 0.028f, Ink),
+                    new("Left stick   move        Right stick   turn the view", 0.028f, Ink),
+                    new("Holding an object: right stick rotates it", 0.028f, Ink),
+                    new("Right grip + right stick   rotate the placement preview", 0.028f, Ink),
+                    new("Left trigger + right stick   rotate aimed object", 0.028f, Ink),
+                    new("Right stick click   show / hide centre pointer", 0.028f, Ink),
                     new("TOOLS", 0.022f, accent),
-                    new("Furniture places items on the floor", 0.026f, Muted),
-                    new("Paint draws 3D strokes where you aim", 0.026f, Muted),
-                    new("Note pins a label on a surface", 0.026f, Muted),
+                    new("Furniture places items where your hand points", 0.026f, Muted),
+                    new("Paint draws where your hand points; hold B to erase", 0.026f, Muted),
+                    new("Note pins a label; aim at one and press X to change it", 0.026f, Muted),
                     new("Menu button: next page, then close", 0.024f, Muted)
                 };
             }
@@ -226,7 +229,7 @@ namespace MemoryRoom
                 blocks = new List<Block>
                 {
                     new("VOICE COMMANDS  (2/2)", 0.024f, accent),
-                    new("Press Y and speak naturally, in English:", 0.026f, Muted),
+                    new("Press Y and speak naturally, in your language:", 0.026f, Muted),
                     new("\u2022 Make all the chairs blue", 0.028f, Ink),
                     new("\u2022 Make the left chair red", 0.028f, Ink),
                     new("\u2022 Add two lamps next to the sofa", 0.028f, Ink),

@@ -54,14 +54,16 @@ ACTION_SCHEMA = {
                     "z": {"type": "number", "minimum": -3.65, "maximum": 3.65},
                     "rotationY": {"type": "number", "minimum": -360, "maximum": 360},
                     "quantity": {"type": "integer", "minimum": 1, "maximum": 4},
-                    "relation": {"type": "string", "enum": ["", "near", "next_to", "in_front_of", "between", "face"]},
+                    "relation": {"type": "string", "enum": ["", "near", "next_to", "in_front_of", "between", "face", "left_of", "right_of"]},
+                    "moveDirection": {"type": "string", "enum": ["", "left", "right", "forward", "backward", "closer", "farther"]},
+                    "moveDistance": {"type": "number", "minimum": 0, "maximum": 6},
                     "referenceId": {"type": "string"},
                     "referenceId2": {"type": "string"},
                     "lightPreset": {"type": "string", "enum": ["", "warm", "cool", "neutral", "dim", "bright"]},
                     "lightIntensity": {"type": "number", "minimum": 0.3, "maximum": 1.6},
                 },
                 "required": ["type", "targetId", "targetIds", "targetKind", "furnitureType", "color", "scaleFactor", "positionMode", "x", "z", "rotationY", "quantity",
-                             "relation", "referenceId", "referenceId2", "lightPreset", "lightIntensity"],
+                             "relation", "moveDirection", "moveDistance", "referenceId", "referenceId2", "lightPreset", "lightIntensity"],
             },
         },
     },
@@ -70,13 +72,37 @@ ACTION_SCHEMA = {
 
 
 SYSTEM_PROMPT = """You are the NESTRA Voice planner for a VR interior-design application.
-Convert an English request into a small, safe list of scene actions.
+Convert a request, written or spoken in any language, into a small, safe list of scene actions.
+Write assistantMessage in the same language as the request.
 Use only object IDs and furniture kinds present in the scene unless the user asks to add an item.
 Each scene object has: id, kind, color, position, distance (metres from the player), bearing (direction
 relative to where the player faces: front, front-left, left, behind...), region (place in the room, for example
 far-left or near-right; the player enters at the near side), nearestId (its closest neighbour) and gazeAngle
 (degrees between the player's gaze and the object; small means the player is looking at it).
-gazeTargetId is the object the player is looking at, when there is one.
+DIRECTIONS RELATIVE TO THE PLAYER ("my left", "to the right", "in front of me", "closer to me", "forward"): do NOT
+convert them to x and z yourself, you cannot see which way the player faces. Use moveDirection (left, right, forward,
+backward, closer, farther) with moveDistance in metres (about 0.5 for "a bit", 1 for "a little", 2 or more for "far";
+0 means a default). The app converts it with the player's real position and orientation at the time of the request.
+This works for a move action and for an add action ("add a lamp on my left": add, moveDirection left, moveDistance 1.5,
+x and z 0). For "to the left of the sofa" or "to the right of the table" use relation left_of or right_of with
+referenceId; this is also seen from the player's point of view. Use x and z only for absolute places such as gazePoint.
+For every action with no direction set moveDirection to an empty string and moveDistance to 0.
+Left/right and near/far from the player's point of view: every object has lateral (metres to the player's right is
+positive, to the left is negative), ahead (metres in front of the player), and, among objects of the same kind,
+leftRank (1 = the leftmost one for the player, kindCount = the rightmost), nearRank (1 = the closest). For "the chair
+most to my left" use the chair with leftRank 1; for "the rightmost lamp" use the lamp whose leftRank equals kindCount;
+for "the closest table" use nearRank 1. Never decide left or right from the room coordinates or the region name, because
+they do not depend on where the player faces.
+Room landmarks: scene.landmarks lists fixed features of the room (window, rug, ceiling light, and the left, right,
+back and front walls) with their position and half-size. Every object has landmarkDistances: its distance in metres to
+each landmark. For "near the window", "by the back wall", "the chair next to the rug" compare those distances and pick
+the object with the SMALLEST distance to that landmark; never guess from the object's side or region. When several
+objects share a kind, always compare them this way before choosing, and mention the distance in assistantMessage.
+gazeTargetId is the object the player is looking at, when there is one. The player's head ray is sent with every
+request: gazePoint is where it lands in the room (x, z are floor coordinates) and gazeSurface says what it hits
+(a furniture kind, floor, ceiling or a wall such as back wall). Use it for "here", "there", "that corner", "this wall":
+for "put a lamp here" add the item with positionMode absolute and x, z taken from gazePoint. A request that has
+no actionable intent at all (for example only "make" or "change it") needs a clarification asking what to change.
 The user must NEVER have to look at an object to change it. Resolve targets from the situation, in this order:
 1. Explicit descriptors in the request: kind, colour, side or region ("the left chair", "the lamp in the far corner",
    "the closest table", "the chair next to the sofa").
@@ -95,7 +121,7 @@ For each non-add, non-lighting action supply existing IDs only. For add and ligh
 For a plan return responseType plan with all requested actions. User-relative directions use playerForward
 and playerPosition. If a request cannot be fulfilled, ask for a supported alternative.
 Never generate code. Never use actions outside the schema.
-Describe the preview in plain English, including the affected furniture.
+Describe the preview in plain language (the same language as the request), including the affected furniture.
 Keep objects within room bounds and avoid excessive scale. Use relative movement unless the user gives a clear location.
 Spatial relations: when the user places or moves something relative to another object ("next to the sofa",
 "near the window side chair", "between the two chairs", "in front of the sofa", "face the table"), do not guess
@@ -198,7 +224,10 @@ def transcribe(audio: bytes, filename: str) -> str:
         parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode())
 
     add_field("model", TRANSCRIBE_MODEL)
-    add_field("language", "en")
+    # No forced language: the model detects it, so any language works. Set NESTRA_TRANSCRIBE_LANGUAGE to force one.
+    forced_language = os.getenv("NESTRA_TRANSCRIBE_LANGUAGE", "").strip()
+    if forced_language:
+        add_field("language", forced_language)
     parts.append(
         f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: audio/wav\r\n\r\n".encode()
         + audio
@@ -277,7 +306,7 @@ def self_test() -> None:
         "actions": [{
             "type": "recolor", "targetId": "sofa-1", "targetIds": ["sofa-1", "sofa-2"], "targetKind": "sofa", "furnitureType": "",
             "color": "blue", "scaleFactor": 1.0, "positionMode": "", "x": 0.0, "z": 0.0,
-            "rotationY": 0.0, "quantity": 1, "relation": "", "referenceId": "", "referenceId2": "",
+            "rotationY": 0.0, "quantity": 1, "relation": "", "moveDirection": "", "moveDistance": 0.0, "referenceId": "", "referenceId2": "",
             "lightPreset": "", "lightIntensity": 1.0,
         }],
     }

@@ -26,6 +26,23 @@ namespace MemoryRoom
         public Vector3 ToVector3() => new(x, y, z);
     }
 
+    /// <summary>A fixed feature of the room (window, rug, a wall...) the planner can refer to.</summary>
+    [Serializable]
+    public sealed class NestraLandmark
+    {
+        public string name;
+        public NestraVector3 position;
+        public float extentX;
+        public float extentZ;
+    }
+
+    [Serializable]
+    public sealed class NestraLandmarkDistance
+    {
+        public string name;
+        public float distance;
+    }
+
     [Serializable]
     public sealed class NestraSceneObject
     {
@@ -41,12 +58,22 @@ namespace MemoryRoom
         public string region;
         public string nearestId;
         public float gazeAngle;
+        // Position relative to the player: metres to the right (+) or left (-), and metres straight ahead.
+        public float lateral;
+        public float ahead;
+        // Rank among objects of the same kind, from the player's point of view (1 = leftmost / closest).
+        public int leftRank;
+        public int nearRank;
+        public int kindCount;
+        public List<NestraLandmarkDistance> landmarkDistances = new();
     }
 
     [Serializable]
     public sealed class NestraSceneSnapshot
     {
         public string gazeTargetId;
+        public NestraVector3 gazePoint;
+        public string gazeSurface;
         public NestraVector3 playerPosition;
         public NestraVector3 playerForward;
         public List<NestraSceneObject> objects = new();
@@ -54,6 +81,7 @@ namespace MemoryRoom
         public float roomDepth = 8f;
         public string lightPreset = "neutral";
         public float lightIntensity = 1f;
+        public List<NestraLandmark> landmarks = new();
     }
 
     [Serializable]
@@ -72,6 +100,10 @@ namespace MemoryRoom
         public float rotationY;
         public int quantity = 1;
         public string relation;
+        // Direction relative to the player when the request was made: left, right, forward, backward,
+        // closer, farther. The app turns it into world coordinates, so the planner never has to.
+        public string moveDirection;
+        public float moveDistance;
         public string referenceId;
         public string referenceId2;
         public string lightPreset;
@@ -116,7 +148,7 @@ namespace MemoryRoom
     }
 
     /// <summary>
-    /// Voice-first assistant for NESTRA. It records English speech, sends scene context to
+    /// Voice-first assistant for NESTRA. It records speech in any language, sends scene context to
     /// a local bridge, previews constrained JSON actions, and requires confirmation.
     /// A deterministic English parser keeps the prototype usable without a network or API key.
     /// </summary>
@@ -147,7 +179,7 @@ namespace MemoryRoom
         private string serverUrl;
         private string typedCommand = "Replace the sofa with a bigger blue model";
         private string lastTranscript = "";
-        private string status = "Ready. Press Y to speak or type an English request.";
+        private string status = "Ready. Press Y to speak or type a request.";
         private bool serverAvailable;
         private bool requestInFlight;
         private bool recording;
@@ -210,7 +242,7 @@ namespace MemoryRoom
         {
             const float width = 540f;
             GUILayout.BeginArea(new Rect(18f, 18f, width, 238f), GUI.skin.box);
-            GUILayout.Label("NESTRA VOICE — English commands");
+            GUILayout.Label("NESTRA VOICE");
             GUILayout.Label("Bridge: " + (serverAvailable ? "connected" : "offline fallback") + "   " + serverUrl);
 
             GUILayout.BeginHorizontal();
@@ -254,17 +286,17 @@ namespace MemoryRoom
             string normalized = command.Trim().TrimEnd('.', '?', '!').ToLowerInvariant();
             lastTranscript = command.Trim();
 
-            if (normalized is "cancel" or "no" or "discard it")
+            if (normalized is "cancel" or "no" or "discard it" or "annule" or "annuler" or "non" or "iptal" or "hayır" or "hayir")
             {
                 CancelInteraction();
                 return;
             }
-            if (!HasQuestion && (normalized is "confirm" or "yes" or "apply it"))
+            if (!HasQuestion && (normalized is "confirm" or "yes" or "apply it" or "oui" or "confirme" or "confirmer" or "valide" or "evet" or "onayla" or "tamam"))
             {
                 ConfirmPreview();
                 return;
             }
-            if (normalized is "undo" or "undo it" or "undo that")
+            if (normalized is "undo" or "undo it" or "undo that" or "annule tout" or "défaire" or "defaire" or "geri al")
             {
                 ClearConversation();
                 UndoLastChange();
@@ -274,6 +306,18 @@ namespace MemoryRoom
             {
                 status = "Confirm or cancel the current preview first.";
                 return;
+            }
+
+            // "write call the electrician" edits the aimed note (or creates one with the Note tool).
+            Match noteText = Regex.Match(command.Trim(), @"^(?:write|label|note\s*:|écris|ecris|étiquette|etiquette|yaz|not\s*:)\s*[:,\-]?\s*(.+)$", RegexOptions.IgnoreCase);
+            if (noteText.Success && NoteTextHandler != null)
+            {
+                string text = noteText.Groups[1].Value.Trim().TrimEnd('.', '!', '?');
+                if (text.Length > 0 && NoteTextHandler(text))
+                {
+                    status = "Note text set: \u201C" + text + "\u201D";
+                    return;
+                }
             }
 
             if (HasQuestion)
@@ -307,6 +351,13 @@ namespace MemoryRoom
             status = "Understanding the request…";
             NestraActionPlan plan = null;
             NestraContext.Enrich(payload.scene);
+            planScene = payload.scene;
+            foreach (NestraSceneObject item in payload.scene.objects)
+            {
+                NestraLandmarkDistance window = item.landmarkDistances.Find(l => l.name == "window");
+                Debug.Log($"NESTRA scene: {item.kind} @({item.position.x:F1},{item.position.z:F1}) windowDistance={(window != null ? window.distance.ToString("F1") : "-")} " +
+                          $"bearing={item.bearing} lateral={item.lateral:F1} leftRank={item.leftRank}/{item.kindCount} gazeAngle={item.gazeAngle:F0} via={(serverAvailable ? "bridge" : "offline")}");
+            }
             if (serverAvailable)
             {
                 byte[] body = Encoding.UTF8.GetBytes(JsonUtility.ToJson(payload));
@@ -362,7 +413,7 @@ namespace MemoryRoom
 #endif
             if (Microphone.devices.Length == 0)
             {
-                status = "No microphone was detected. Use the English text field.";
+                status = "No microphone was detected. Use the text field.";
                 return;
             }
 
@@ -399,7 +450,7 @@ namespace MemoryRoom
                     yield break;
                 }
             }
-            status = "Transcribing English speech…";
+            status = "Transcribing speech…";
             WWWForm form = new();
             form.AddBinaryData("file", wav, "nestra-command.wav", "audio/wav");
             using UnityWebRequest request = UnityWebRequest.Post(serverUrl.TrimEnd('/') + "/transcribe", form);
@@ -423,6 +474,9 @@ namespace MemoryRoom
             typedCommand = response.text;
             SubmitCommand(response.text, context);
         }
+
+        /// <summary>Set by the room: applies dictated text to the aimed note. Returns false if there is no note to edit.</summary>
+        public Func<string, bool> NoteTextHandler;
 
         private bool healthCheckRunning;
         private bool healthKnown;
@@ -450,8 +504,8 @@ namespace MemoryRoom
             bool idle = !requestInFlight && !recording && !HasPending && !HasQuestion;
             if (idle && (!healthKnown || wasAvailable != available))
                 status = available
-                    ? "Bridge connected. Press Y to speak or type an English request."
-                    : "Offline mode. Retrying the bridge automatically; simple commands still work.";
+                    ? "Bridge connected. Press Y to speak or type a request."
+                    : "Offline mode. Retrying the bridge automatically; basic English commands still work.";
             healthKnown = true;
         }
 
@@ -474,7 +528,13 @@ namespace MemoryRoom
 #endif
             if (string.IsNullOrWhiteSpace(command)) yield break;
             yield return new WaitForSecondsRealtime(5f);
-            SubmitCommand(command);
+            // Several commands can be chained with "||" (for example "add two chairs||confirm||remove ...").
+            foreach (string part in command.Split(new[] { "||" }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                while (requestInFlight) yield return null;
+                SubmitCommand(part.Trim());
+                yield return new WaitForSecondsRealtime(4f);
+            }
         }
 
         private IEnumerator RequestMicrophonePermission()
@@ -498,7 +558,15 @@ namespace MemoryRoom
             pendingBefore = CaptureScene();
 
             foreach (NestraAction action in plan.actions.Take(12))
+            {
+                FurnitureMarker first = FindTargets(action).FirstOrDefault();
+                Debug.Log($"NESTRA plan: {action.type} target={(first != null ? first.Kind + " @" + first.transform.position.ToString("F1") : action.targetId)} " +
+                          $"targets={(action.targetIds != null ? action.targetIds.Count : 0)} relation={action.relation}");
+                Vector3 beforePosition = first != null ? first.transform.position : Vector3.zero;
                 ExecuteAction(action);
+                if (first != null && action.type == "move")
+                    Debug.Log($"NESTRA move: {first.Kind} {beforePosition.ToString("F1")} -> {first.transform.position.ToString("F1")} direction={action.moveDirection} distance={action.moveDistance:F1}");
+            }
             ValidateSceneLayout();
 
             pendingAfter = CaptureScene();
@@ -518,6 +586,8 @@ namespace MemoryRoom
                 return;
             }
             ClearPreviewOverlay();
+            // The user may have moved or rotated pieces by hand while previewing: keep those adjustments.
+            pendingAfter = CaptureScene();
             undoSnapshot = pendingBefore;
             RestoreSnapshot(pendingAfter);
             pendingBefore = null;
@@ -595,6 +665,8 @@ namespace MemoryRoom
                     Vector3 position = target.transform.position;
                     if (TryResolveRelation(action, target, GetFootprintRadius(target.gameObject), out Vector3 relatedPosition))
                         position = relatedPosition;
+                    else if (TryDirectionalOffset(action, position, out Vector3 movedPosition))
+                        position = movedPosition;
                     else if (string.Equals(action.positionMode, "absolute", StringComparison.OrdinalIgnoreCase))
                         position = new Vector3(action.x, 0f, action.z);
                     else
@@ -651,6 +723,8 @@ namespace MemoryRoom
                         Vector3 requested = new(action.x + i * 0.65f, 0f, action.z);
                         if (TryResolveRelation(action, added.GetComponent<FurnitureMarker>(), GetFootprintRadius(added) + i * 0.7f, out Vector3 relatedSpot))
                             requested = relatedSpot;
+                        else if (TryDirectionalSpot(action, i, out Vector3 directionalSpot))
+                            requested = directionalSpot;
                         else if (Mathf.Abs(requested.x) < 0.01f && Mathf.Abs(requested.z) < 0.01f)
                             requested = FindOpenPosition(i);
                         added.transform.position = ClampPosition(requested);
@@ -693,6 +767,13 @@ namespace MemoryRoom
             }
 
             float gap = GetFootprintRadius(reference.gameObject) + selfRadius + 0.12f;
+            if (relation is "left_of" or "right_of")
+            {
+                // "to the left of the sofa", as seen by the player who gave the command.
+                TryPlayerDirection(relation == "left_of" ? "left" : "right", center, out Vector3 side);
+                position = FindFreeSpot(center, gap, selfRadius, mover, side);
+                return true;
+            }
             Camera camera = FindAnyObjectByType<Camera>();
             Vector3 preferred = camera != null ? camera.transform.position - center : Vector3.back;
             preferred.y = 0f;
@@ -796,6 +877,63 @@ namespace MemoryRoom
             glow.shadows = LightShadows.None;
         }
 
+        // Pose of the player when the request was sent, so "my left" means the left at that moment.
+        private NestraSceneSnapshot planScene;
+
+        private bool TryPlayerDirection(string name, Vector3 from, out Vector3 direction)
+        {
+            direction = Vector3.zero;
+            if (string.IsNullOrWhiteSpace(name)) return false;
+            Camera camera = FindAnyObjectByType<Camera>();
+            Vector3 forward = planScene != null ? planScene.playerForward.ToVector3()
+                : camera != null ? camera.transform.forward : Vector3.forward;
+            Vector3 player = planScene != null ? planScene.playerPosition.ToVector3()
+                : camera != null ? camera.transform.position : Vector3.zero;
+            forward.y = 0f;
+            forward = forward.sqrMagnitude < 0.0001f ? Vector3.forward : forward.normalized;
+            Vector3 right = Vector3.Cross(Vector3.up, forward);
+
+            Vector3 towardPlayer = player - from;
+            towardPlayer.y = 0f;
+            towardPlayer = towardPlayer.sqrMagnitude < 0.0001f ? -forward : towardPlayer.normalized;
+
+            switch (name.Trim().ToLowerInvariant())
+            {
+                case "left": direction = -right; return true;
+                case "right": direction = right; return true;
+                case "forward": direction = forward; return true;
+                case "backward": direction = -forward; return true;
+                case "closer": direction = towardPlayer; return true;
+                case "farther": direction = -towardPlayer; return true;
+                default: return false;
+            }
+        }
+
+        private bool TryDirectionalOffset(NestraAction action, Vector3 from, out Vector3 result)
+        {
+            result = from;
+            if (!TryPlayerDirection(action.moveDirection, from, out Vector3 direction)) return false;
+            float distance = action.moveDistance > 0.01f ? Mathf.Clamp(action.moveDistance, 0.1f, 6f) : 0.6f;
+            result = from + direction * distance;
+            return true;
+        }
+
+        /// <summary>Where to add a new piece when it is placed "on my left" or "in front of me".</summary>
+        private bool TryDirectionalSpot(NestraAction action, int index, out Vector3 spot)
+        {
+            spot = Vector3.zero;
+            string name = (action.moveDirection ?? string.Empty).Trim().ToLowerInvariant();
+            if (name is not ("left" or "right" or "forward" or "backward")) return false;
+            Camera camera = FindAnyObjectByType<Camera>();
+            Vector3 player = planScene != null ? planScene.playerPosition.ToVector3() : camera != null ? camera.transform.position : Vector3.zero;
+            player.y = 0f;
+            if (!TryPlayerDirection(name, player, out Vector3 direction)) return false;
+            float distance = action.moveDistance > 0.01f ? Mathf.Clamp(action.moveDistance, 0.5f, 6f) : 1.6f;
+            Vector3 across = Vector3.Cross(Vector3.up, direction);
+            spot = player + direction * distance + across * (index * 0.7f);
+            return true;
+        }
+
         /// <summary>Every object an action applies to: targetIds plus targetId, without duplicates.</summary>
         private List<FurnitureMarker> FindTargets(NestraAction action)
         {
@@ -824,6 +962,18 @@ namespace MemoryRoom
                 lightPreset = lightPreset,
                 lightIntensity = lightIntensity
             };
+            if (camera != null && Physics.Raycast(camera.transform.position, camera.transform.forward, out RaycastHit gazeHit, 12f))
+            {
+                snapshot.gazePoint = NestraVector3.From(gazeHit.point);
+                FurnitureMarker looked = gazeHit.collider.GetComponentInParent<FurnitureMarker>();
+                snapshot.gazeSurface = looked != null ? looked.Kind : gazeHit.collider.name.ToLowerInvariant();
+            }
+            else
+            {
+                snapshot.gazePoint = NestraVector3.From(Vector3.zero);
+                snapshot.gazeSurface = "nothing";
+            }
+            CollectLandmarks(snapshot);
             foreach (FurnitureMarker marker in ActiveFurniture())
             {
                 snapshot.objects.Add(new NestraSceneObject
@@ -837,6 +987,31 @@ namespace MemoryRoom
                 });
             }
             return snapshot;
+        }
+
+        // Room features the user can refer to ("near the window"). Names match the generated room.
+        private static readonly (string objectName, string landmark)[] LandmarkObjects =
+        {
+            ("Window Glass", "window"), ("Rug", "rug"), ("Ceiling Light", "ceiling light"),
+            ("Left Wall", "left wall"), ("Right Wall", "right wall"),
+            ("Back Wall", "back wall"), ("Front Wall", "front wall")
+        };
+
+        private static void CollectLandmarks(NestraSceneSnapshot snapshot)
+        {
+            foreach ((string objectName, string landmark) in LandmarkObjects)
+            {
+                GameObject found = GameObject.Find(objectName);
+                if (found == null || !found.TryGetComponent(out Renderer renderer)) continue;
+                Bounds bounds = renderer.bounds;
+                snapshot.landmarks.Add(new NestraLandmark
+                {
+                    name = landmark,
+                    position = NestraVector3.From(bounds.center),
+                    extentX = bounds.extents.x,
+                    extentZ = bounds.extents.z
+                });
+            }
         }
 
         private void RestoreSnapshot(NestraSceneSnapshot snapshot)
@@ -1155,6 +1330,8 @@ namespace MemoryRoom
                 Vector3 position = item.position.ToVector3();
                 Vector3 flat = new(position.x - eye.x, 0f, position.z - eye.z);
                 item.distance = Mathf.Round(flat.magnitude * 10f) / 10f;
+                item.lateral = Mathf.Round(Vector3.Dot(Vector3.Cross(Vector3.up, forward), flat) * 10f) / 10f;
+                item.ahead = Mathf.Round(Vector3.Dot(forward, flat) * 10f) / 10f;
                 item.bearing = Bearing(Vector3.SignedAngle(forward, flat, Vector3.up));
                 item.region = Region(position);
                 item.gazeAngle = Mathf.Round(Vector3.Angle(gaze, position + Vector3.up * 0.7f - eye));
@@ -1168,6 +1345,33 @@ namespace MemoryRoom
                     if (d < best) { best = d; nearest = other; }
                 }
                 item.nearestId = nearest?.id ?? string.Empty;
+
+                // Distance on the floor plan from the object to each landmark's footprint.
+                item.landmarkDistances = new List<NestraLandmarkDistance>();
+                foreach (NestraLandmark landmark in scene.landmarks)
+                {
+                    float dx = Mathf.Max(Mathf.Abs(position.x - landmark.position.x) - landmark.extentX, 0f);
+                    float dz = Mathf.Max(Mathf.Abs(position.z - landmark.position.z) - landmark.extentZ, 0f);
+                    item.landmarkDistances.Add(new NestraLandmarkDistance
+                    {
+                        name = landmark.name,
+                        distance = Mathf.Round(Mathf.Sqrt(dx * dx + dz * dz) * 10f) / 10f
+                    });
+                }
+            }
+            AssignRanks(scene);
+        }
+
+        /// <summary>Ranks objects of the same kind from the player's point of view (1 = leftmost, 1 = closest).</summary>
+        private static void AssignRanks(NestraSceneSnapshot scene)
+        {
+            foreach (var group in scene.objects.GroupBy(o => o.kind))
+            {
+                List<NestraSceneObject> members = group.ToList();
+                int index = 1;
+                foreach (NestraSceneObject o in members.OrderBy(o => o.lateral)) { o.leftRank = index++; o.kindCount = members.Count; }
+                index = 1;
+                foreach (NestraSceneObject o in members.OrderBy(o => o.distance)) o.nearRank = index++;
             }
         }
 
@@ -1281,13 +1485,15 @@ namespace MemoryRoom
                             Vector3 direction = scene.playerForward.ToVector3();
                             direction.y = 0;
                             direction.Normalize();
-                            if (Has(clause, "closer")) direction = Vector3.ProjectOnPlane(
-                                scene.playerPosition.ToVector3() - target.position.ToVector3(), Vector3.up).normalized;
-                            else if (Has(clause, "right")) direction = Vector3.Cross(Vector3.up, direction);
-                            else if (Has(clause, "left")) direction = Vector3.Cross(direction, Vector3.up);
-                            else if (!Has(clause, "forward") && !Regex.IsMatch(clause.Trim(), @"^move (the |this )?(lamp|chair|sofa|table|item|one|it)$")) return Unsupported();
+                            string directionName;
+                            if (Has(clause, "closer")) directionName = "closer";
+                            else if (Has(clause, "right")) directionName = "right";
+                            else if (Has(clause, "left")) directionName = "left";
+                            else if (Has(clause, "forward")) directionName = "forward";
+                            else if (Regex.IsMatch(clause.Trim(), @"^move (the |this )?(lamp|chair|sofa|table|item|one|it)$")) directionName = "forward";
+                            else return Unsupported();
                             result.actions.Add(new NestraAction { type = "move", targetId = target.id,
-                                positionMode = "relative", x = direction.x * 0.45f, z = direction.z * 0.45f });
+                                moveDirection = directionName, moveDistance = 0.45f });
                         }
                     }
                 }
@@ -1311,6 +1517,17 @@ namespace MemoryRoom
             if (candidates.Count == 1) return candidates;
             if (kind != "" && PluralKind.IsMatch(clause)) return candidates;
 
+            // "the chair that is the most to my left", "the leftmost chair", "the rightmost lamp"
+            Match side = Regex.Match(clause, @"\b(leftmost|rightmost)\b|\b(?:most|furthest|farthest)\s+(?:to\s+)?(?:my\s+|the\s+)?(left|right)\b");
+            if (side.Success)
+            {
+                bool wantsLeft = side.Value.Contains("left");
+                return new List<NestraSceneObject>
+                {
+                    wantsLeft ? candidates.OrderBy(o => o.lateral).First() : candidates.OrderByDescending(o => o.lateral).First()
+                };
+            }
+
             Match descriptor = Regex.Match(clause, @"\b(closest|nearest|farthest|furthest|left|right|front|back)\s+(?:sofa|couch|table|desk|chair|seat|lamp|light)\b");
             if (descriptor.Success)
             {
@@ -1332,6 +1549,19 @@ namespace MemoryRoom
                         _ => candidates.OrderBy(Ahead).First()
                     }
                 };
+            }
+
+            Match landmark = Regex.Match(clause, @"\b(?:near|by|next to|close to|beside)\s+(?:the\s+)?(window|rug|ceiling light|left wall|right wall|back wall|front wall)\b");
+            if (landmark.Success)
+            {
+                string name = landmark.Groups[1].Value;
+                NestraSceneObject closest = candidates
+                    .Select(o => (o, d: o.landmarkDistances.FirstOrDefault(l => l.name == name)))
+                    .Where(t => t.d != null)
+                    .OrderBy(t => t.d.distance)
+                    .Select(t => t.o)
+                    .FirstOrDefault();
+                if (closest != null) return new List<NestraSceneObject> { closest };
             }
 
             if (selected != null && candidates.Contains(selected)) return new List<NestraSceneObject> { selected };

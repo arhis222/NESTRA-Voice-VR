@@ -1,6 +1,6 @@
 # NESTRA Voice
 
-English-language Meta Quest 3 prototype for voice-first interior decoration.
+Meta Quest 3 prototype for voice-first interior decoration. Speak in your own language.
 
 Private repository collaborators can clone the project with:
 
@@ -19,10 +19,10 @@ The API key stays on the Mac and is never stored in the Quest APK.
 
 ## Implemented MVP
 
-- Runtime-generated room and English user interface.
+- Runtime-generated room and user interface.
 - Sofa, table, chair, and lamp library.
 - Voice recording on Quest or macOS.
-- English speech-to-text through the local bridge.
+- Speech-to-text in any language through the local bridge (automatic language detection).
 - Scene-aware LLM planning with gaze target context.
 - Safe actions: add, replace, remove, recolor, move, rotate, and scale.
 - Multi-object actions in a single request.
@@ -31,7 +31,7 @@ The API key stays on the Mac and is never stored in the Quest APK.
 - Room-bound and basic collision validation.
 - Green preview before execution.
 - Confirm, cancel, and undo.
-- Offline English parser when the bridge is unavailable.
+- Offline parser (basic English commands) when the bridge is unavailable.
 - Existing controller placement, painting, notes, grab, delete, and locomotion tools.
 
 ## Open the project
@@ -49,7 +49,7 @@ Desktop controls:
 
 - `WASD`: move.
 - Hold the right mouse button: look.
-- Type an English command in the NESTRA panel and select **Send**.
+- Type a command in the NESTRA panel and select **Send**.
 - `V`: start or stop voice recording.
 - `Enter`: confirm a preview.
 - `Escape`: cancel a preview.
