@@ -15,11 +15,12 @@ namespace MemoryRoom
         private const int FontPx = 64;
         private const float DefaultScale = 0.1f;
         private const float PanelDistance = 1.5f;
-        private const float CardIdleSeconds = 16f;
+        private const float CardIdleSeconds = 9f;
+        private const float HelpAutoHideSeconds = 14f;
 
         private static readonly Color Ink = new(0.96f, 0.97f, 0.99f);
         private static readonly Color Muted = new(0.62f, 0.68f, 0.76f);
-        private static readonly Color Glass = new(0.055f, 0.07f, 0.1f, 0.9f);
+        private static readonly Color Glass = new(0.055f, 0.07f, 0.1f, 0.8f);
 
         private Font font;
         private float unitsPerPixel = DefaultScale;
@@ -39,6 +40,7 @@ namespace MemoryRoom
         private string lastReply = string.Empty;
         private string lastTranscript = string.Empty;
         private float lastChange = -100f;
+        private float helpAutoHideAt;
 
         public static NestraHud Create(Camera camera, NestraVoiceAssistant assistant)
         {
@@ -58,6 +60,7 @@ namespace MemoryRoom
         public bool ToggleHelp()
         {
             helpVisible = !helpVisible;
+            helpAutoHideAt = 0f; // A manual toggle cancels the first-launch auto-hide.
             return helpVisible;
         }
 
@@ -69,6 +72,7 @@ namespace MemoryRoom
             try
             {
                 helpVisible = PlayerPrefs.GetInt("NestraHelpSeen", 0) == 0;
+                if (helpVisible) helpAutoHideAt = Time.unscaledTime + HelpAutoHideSeconds;
                 PlayerPrefs.SetInt("NestraHelpSeen", 1);
                 PlayerPrefs.Save();
             }
@@ -124,9 +128,15 @@ namespace MemoryRoom
                 return;
             }
 
+            if (helpVisible && helpAutoHideAt > 0f && Time.unscaledTime > helpAutoHideAt) helpVisible = false;
+
             UpdateChip();
             UpdateCard();
             UpdateHelp();
+
+            chip.Tick(Time.unscaledDeltaTime);
+            card.Tick(Time.unscaledDeltaTime);
+            help.Tick(Time.unscaledDeltaTime);
         }
 
         // ----- Panels -----
@@ -170,13 +180,14 @@ namespace MemoryRoom
             }
 
             Color accent = StateColor(assistant.HudMode);
-            var blocks = new List<Block> { new("NESTRA  -  " + assistant.HudMode, 0.026f, accent) };
-            if (transcript.Length > 0) blocks.Add(new("You: “" + transcript + "”", 0.031f, Muted));
-            if (reply.Length > 0) blocks.Add(new(reply, 0.038f, Ink));
-            blocks.Add(new(HintFor(assistant.HudMode), 0.025f, accent));
+            var blocks = new List<Block> { new("NESTRA  -  " + assistant.HudMode, 0.022f, accent) };
+            if (transcript.Length > 0) blocks.Add(new("You: “" + transcript + "”", 0.027f, Muted));
+            if (reply.Length > 0) blocks.Add(new(reply, 0.033f, Ink));
+            blocks.Add(new(HintFor(assistant.HudMode), 0.023f, accent));
 
-            card.Layout(blocks, accent, 0.62f, 1.1f, 0.026f);
-            card.Place(anchor, new Vector3(0f, -0.2f, PanelDistance));
+            // Compact and low in the view so it never covers what the user is working on.
+            card.Layout(blocks, accent, 0.5f, 0.8f, 0.02f);
+            card.Place(anchor, new Vector3(0f, -0.3f, PanelDistance));
         }
 
         private void UpdateHelp()
@@ -188,20 +199,20 @@ namespace MemoryRoom
             }
             var blocks = new List<Block>
             {
-                new("CONTROLS", 0.028f, StateColor("READY")),
-                new("Y   speak to NESTRA", 0.034f, Ink),
-                new("Left trigger   apply the preview", 0.034f, Ink),
-                new("Left grip   cancel", 0.034f, Ink),
-                new("Right trigger   place or paint", 0.034f, Ink),
-                new("Right grip   grab furniture", 0.034f, Ink),
-                new("A   change tool        X   change item", 0.034f, Ink),
-                new("B   delete the aimed object", 0.034f, Ink),
-                new("Left stick   move        Right stick   rotate", 0.034f, Ink),
-                new("Right stick click   pointer: head or hand", 0.034f, Ink),
-                new("Menu button or left stick click   show / hide this panel", 0.03f, Muted)
+                new("CONTROLS", 0.024f, StateColor("READY")),
+                new("Y   speak to NESTRA", 0.03f, Ink),
+                new("Left trigger   apply the preview", 0.03f, Ink),
+                new("Left grip   cancel", 0.03f, Ink),
+                new("Right trigger   place or paint", 0.03f, Ink),
+                new("Right grip   grab furniture", 0.03f, Ink),
+                new("A   change tool        X   change item", 0.03f, Ink),
+                new("B   delete the aimed object", 0.03f, Ink),
+                new("Left stick   move        Right stick   rotate", 0.03f, Ink),
+                new("Right stick click   pointer: head or hand", 0.03f, Ink),
+                new("Menu button or left stick click   show / hide", 0.025f, Muted)
             };
-            help.Layout(blocks, StateColor("READY"), 0.9f, 1.25f, 0.032f);
-            help.Place(anchor, new Vector3(0f, 0.02f, PanelDistance));
+            help.Layout(blocks, StateColor("READY"), 0.8f, 1.0f, 0.024f);
+            help.Place(anchor, new Vector3(0f, 0f, PanelDistance));
         }
 
         private static string HintFor(string mode) => mode switch
@@ -303,7 +314,11 @@ namespace MemoryRoom
             private readonly Material barMaterial;
             private readonly Transform bar;
             private readonly List<TextMesh> texts = new();
+            private readonly List<Color> textBase = new();
             private Vector2 lastSize = Vector2.zero;
+            private Color accentColor = Color.white;
+            private float alpha;
+            private bool wantVisible;
 
             public Panel(NestraHud owner, string name, Vector2 pivot)
             {
@@ -327,12 +342,26 @@ namespace MemoryRoom
                 bar.SetParent(root, false);
                 barMaterial = new Material(shader) { mainTexture = Texture2D.whiteTexture, renderQueue = 4001 };
                 barObject.GetComponent<MeshRenderer>().sharedMaterial = barMaterial;
-                SetVisible(false);
+                root.gameObject.SetActive(false);
             }
 
-            public void SetVisible(bool visible)
+            public void SetVisible(bool visible) => wantVisible = visible;
+
+            /// <summary>Fades the panel in and out and applies the current alpha to every part.</summary>
+            public void Tick(float deltaTime)
             {
-                if (root.gameObject.activeSelf != visible) root.gameObject.SetActive(visible);
+                alpha = Mathf.MoveTowards(alpha, wantVisible ? 1f : 0f, deltaTime * 5f);
+                bool active = alpha > 0.002f;
+                if (root.gameObject.activeSelf != active) root.gameObject.SetActive(active);
+                if (!active) return;
+
+                backdropMaterial.color = new Color(Glass.r, Glass.g, Glass.b, Glass.a * alpha);
+                barMaterial.color = new Color(accentColor.r, accentColor.g, accentColor.b, alpha);
+                for (int i = 0; i < texts.Count && i < textBase.Count; i++)
+                {
+                    Color c = textBase[i];
+                    texts[i].color = new Color(c.r, c.g, c.b, c.a * alpha);
+                }
             }
 
             public void Place(Transform anchor, Vector3 anchorLocalPosition)
@@ -358,8 +387,7 @@ namespace MemoryRoom
 
                 float width = Mathf.Clamp(widest + Padding * 2f + BarWidth + 0.012f + RightGutter, minWidth, maxWidth);
                 BuildBackdrop(width, height);
-                backdropMaterial.color = Glass;
-                barMaterial.color = accent;
+                accentColor = accent;
 
                 float left = -pivot.x * width;
                 float bottom = -pivot.y * height;
@@ -375,13 +403,15 @@ namespace MemoryRoom
                     Block block = blocks[i];
                     text.gameObject.SetActive(true);
                     text.text = string.Join("\n", wrapped[i]);
-                    text.color = block.Color;
+                    while (textBase.Count <= used - 1) textBase.Add(Color.white);
+                    textBase[used - 1] = block.Color;
                     text.characterSize = block.Em / (FontPx * owner.unitsPerPixel);
                     text.transform.localPosition = new Vector3(left + Padding + BarWidth + 0.012f, cursor, -0.003f);
                     cursor -= wrapped[i].Count * block.Em * LineFactor + gap;
                 }
                 for (int i = used; i < texts.Count; i++) texts[i].gameObject.SetActive(false);
-                SetVisible(true);
+                wantVisible = true;
+                if (!root.gameObject.activeSelf && alpha <= 0.002f) alpha = 0.002f;
             }
 
             private TextMesh TextAt(int index)

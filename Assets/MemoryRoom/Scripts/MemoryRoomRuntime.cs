@@ -68,6 +68,9 @@ namespace MemoryRoom
         private NestraVoiceAssistant assistant;
 
         private Material roomMaterial;
+        private Material floorMaterial;
+        private Material ceilingMaterial;
+        private Material trimMaterial;
         private Material accentMaterial;
         private Material previewMaterial;
 
@@ -110,7 +113,10 @@ namespace MemoryRoom
 
         private void CreateMaterials()
         {
-            roomMaterial = MakeMaterial(new Color(0.73f, 0.77f, 0.82f), "Room Material");
+            roomMaterial = MakeMaterial(new Color(0.9f, 0.88f, 0.84f), "Wall Material");
+            floorMaterial = MakeMaterial(new Color(0.56f, 0.42f, 0.3f), "Floor Material");
+            ceilingMaterial = MakeMaterial(new Color(0.96f, 0.96f, 0.95f), "Ceiling Material");
+            trimMaterial = MakeMaterial(new Color(0.97f, 0.96f, 0.93f), "Trim Material");
             accentMaterial = MakeMaterial(new Color(0.16f, 0.72f, 0.82f), "Accent Material");
             previewMaterial = MakeMaterial(new Color(0.22f, 0.86f, 0.55f, 0.42f), "Preview Material");
             previewMaterial.SetFloat("_Surface", 1f);
@@ -119,7 +125,8 @@ namespace MemoryRoom
 
         private static Material MakeMaterial(Color color, string materialName)
         {
-            Shader shader = Resources.Load<Shader>("NestraRuntimeColor")
+            Shader shader = Resources.Load<Shader>("NestraRuntimeLit")
+                ?? Resources.Load<Shader>("NestraRuntimeColor")
                 ?? Shader.Find("Universal Render Pipeline/Lit")
                 ?? Shader.Find("Standard");
             if (shader == null)
@@ -128,13 +135,41 @@ namespace MemoryRoom
             return material;
         }
 
+        /// <summary>Flat, light-independent material for glowing surfaces such as the window and ceiling panel.</summary>
+        private static Material MakeUnlitMaterial(Color color, string materialName)
+        {
+            Shader shader = Resources.Load<Shader>("NestraRuntimeColor") ?? Shader.Find("Unlit/Color");
+            if (shader == null)
+                throw new InvalidOperationException("NESTRA unlit shader is missing from the build.");
+            return new Material(shader) { name = materialName, color = color };
+        }
+
         private void BuildRoom()
         {
             var environment = new GameObject("Generated Room").transform;
-            CreateCube("Floor", new Vector3(0f, -0.05f, 0f), new Vector3(8f, 0.1f, 8f), roomMaterial, environment);
-            CreateCube("Back Wall", new Vector3(0f, 1.5f, 4f), new Vector3(8f, 3f, 0.1f), roomMaterial, environment);
-            CreateCube("Left Wall", new Vector3(-4f, 1.5f, 0f), new Vector3(0.1f, 3f, 8f), roomMaterial, environment);
-            CreateCube("Right Wall", new Vector3(4f, 1.5f, 0f), new Vector3(0.1f, 3f, 8f), roomMaterial, environment);
+            // A fully enclosed 8 x 8 x 3 m room: floor, four walls and a ceiling.
+            CreateCube("Floor", new Vector3(0f, -0.05f, 0f), new Vector3(8.2f, 0.1f, 8.2f), floorMaterial, environment);
+            CreateCube("Ceiling", new Vector3(0f, 3.05f, 0f), new Vector3(8.2f, 0.1f, 8.2f), ceilingMaterial, environment);
+            CreateCube("Back Wall", new Vector3(0f, 1.5f, 4f), new Vector3(8.2f, 3.1f, 0.1f), roomMaterial, environment);
+            CreateCube("Front Wall", new Vector3(0f, 1.5f, -4f), new Vector3(8.2f, 3.1f, 0.1f), roomMaterial, environment);
+            CreateCube("Left Wall", new Vector3(-4f, 1.5f, 0f), new Vector3(0.1f, 3.1f, 8.2f), roomMaterial, environment);
+            CreateCube("Right Wall", new Vector3(4f, 1.5f, 0f), new Vector3(0.1f, 3.1f, 8.2f), roomMaterial, environment);
+
+            // Skirting boards give the walls a finished edge.
+            DecorCube("Baseboard Back", new Vector3(0f, 0.08f, 3.93f), new Vector3(7.9f, 0.16f, 0.05f), trimMaterial, environment);
+            DecorCube("Baseboard Front", new Vector3(0f, 0.08f, -3.93f), new Vector3(7.9f, 0.16f, 0.05f), trimMaterial, environment);
+            DecorCube("Baseboard Left", new Vector3(-3.93f, 0.08f, 0f), new Vector3(0.05f, 0.16f, 7.9f), trimMaterial, environment);
+            DecorCube("Baseboard Right", new Vector3(3.93f, 0.08f, 0f), new Vector3(0.05f, 0.16f, 7.9f), trimMaterial, environment);
+
+            // A window on the left wall and a ceiling light panel.
+            Material frame = MakeMaterial(new Color(0.32f, 0.22f, 0.15f), "Window Frame");
+            Material glass = MakeUnlitMaterial(new Color(0.78f, 0.9f, 1f), "Window Glass");
+            DecorCube("Window Frame", new Vector3(-3.93f, 1.65f, 0.6f), new Vector3(0.04f, 1.6f, 2.5f), frame, environment);
+            DecorCube("Window Glass", new Vector3(-3.9f, 1.65f, 0.6f), new Vector3(0.02f, 1.4f, 2.3f), glass, environment);
+            DecorCube("Window Mullion V", new Vector3(-3.885f, 1.65f, 0.6f), new Vector3(0.03f, 1.4f, 0.06f), frame, environment);
+            DecorCube("Window Mullion H", new Vector3(-3.885f, 1.65f, 0.6f), new Vector3(0.03f, 0.06f, 2.3f), frame, environment);
+            DecorCube("Ceiling Light", new Vector3(0f, 2.98f, 0.5f), new Vector3(1.6f, 0.03f, 1.6f),
+                MakeUnlitMaterial(new Color(1f, 0.98f, 0.92f), "Ceiling Light"), environment);
 
             var rug = CreateCube("Rug", new Vector3(0f, 0.015f, 1f), new Vector3(3.5f, 0.025f, 2.4f),
                 MakeMaterial(new Color(0.16f, 0.34f, 0.42f), "Rug"), environment);
@@ -161,9 +196,18 @@ namespace MemoryRoom
             var lightObject = new GameObject("Main Light");
             var light = lightObject.AddComponent<Light>();
             light.type = LightType.Directional;
-            light.intensity = 1.2f;
+            light.intensity = 0.95f;
             lightObject.transform.rotation = Quaternion.Euler(50f, -30f, 0f);
-            RenderSettings.ambientLight = new Color(0.52f, 0.55f, 0.62f);
+            RenderSettings.ambientMode = UnityEngine.Rendering.AmbientMode.Flat;
+            RenderSettings.ambientLight = new Color(0.66f, 0.67f, 0.71f);
+            QualitySettings.pixelLightCount = 4;
+        }
+
+        private static GameObject DecorCube(string objectName, Vector3 position, Vector3 scale, Material material, Transform parent)
+        {
+            GameObject cube = CreateCube(objectName, position, scale, material, parent);
+            cube.GetComponent<Collider>().enabled = false;
+            return cube;
         }
 
         private void BuildFurnitureTemplates()
@@ -248,6 +292,8 @@ namespace MemoryRoom
             cameraObject.transform.localPosition = new Vector3(0f, EyeHeight, 0f);
             playerCamera = cameraObject.AddComponent<Camera>();
             playerCamera.nearClipPlane = 0.05f;
+            playerCamera.clearFlags = CameraClearFlags.SolidColor;
+            playerCamera.backgroundColor = new Color(0.05f, 0.06f, 0.08f);
             cameraObject.AddComponent<AudioListener>();
 
             leftController = CreateController("Left Controller", new Color(0.9f, 0.42f, 0.28f), new Vector3(-0.25f, 1.25f, 0.45f));
@@ -397,6 +443,13 @@ namespace MemoryRoom
             Vector3 forward = Vector3.ProjectOnPlane(playerCamera.transform.forward, Vector3.up).normalized;
             Vector3 right = Vector3.ProjectOnPlane(playerCamera.transform.right, Vector3.up).normalized;
             rig.position += (forward * move.y + right * move.x) * (2f * Time.deltaTime);
+
+            // Keep the head inside the walls (the rig moves, the headset adds its own offset).
+            Vector3 head = playerCamera.transform.position;
+            Vector3 offset = head - rig.position;
+            float limit = 3.55f;
+            rig.position = new Vector3(Mathf.Clamp(head.x, -limit, limit) - offset.x, rig.position.y,
+                Mathf.Clamp(head.z, -limit, limit) - offset.z);
         }
 
         private void UpdateToolSelection()

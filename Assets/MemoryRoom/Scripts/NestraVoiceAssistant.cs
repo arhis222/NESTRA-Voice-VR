@@ -194,6 +194,12 @@ namespace MemoryRoom
             if (!requestInFlight && !recording && Input.GetKeyDown(KeyCode.U))
                 UndoLastChange();
 
+            if (Time.unscaledTime >= nextHealthCheck && !healthCheckRunning && !requestInFlight && !recording)
+            {
+                nextHealthCheck = Time.unscaledTime + 8f;
+                StartCoroutine(CheckServer());
+            }
+
             previousVoiceButton = voiceButton;
             previousConfirmButton = confirmButton;
             previousCancelButton = cancelButton;
@@ -417,21 +423,35 @@ namespace MemoryRoom
             SubmitCommand(response.text, context);
         }
 
+        private bool healthCheckRunning;
+        private bool healthKnown;
+        private float nextHealthCheck;
+
         private IEnumerator CheckServer()
         {
-            if (string.IsNullOrWhiteSpace(serverUrl)) yield break;
+            if (string.IsNullOrWhiteSpace(serverUrl) || healthCheckRunning) yield break;
+            healthCheckRunning = true;
             using UnityWebRequest request = UnityWebRequest.Get(serverUrl.TrimEnd('/') + "/health");
-            request.timeout = 3;
+            request.timeout = 5;
             yield return request.SendWebRequest();
-            serverAvailable = false;
+            bool wasAvailable = serverAvailable;
+            bool available = false;
             if (request.result == UnityWebRequest.Result.Success)
             {
-                try { serverAvailable = JsonUtility.FromJson<NestraHealth>(request.downloadHandler.text)?.llmConfigured == true; }
-                catch (ArgumentException) { serverAvailable = false; }
+                try { available = JsonUtility.FromJson<NestraHealth>(request.downloadHandler.text)?.llmConfigured == true; }
+                catch (ArgumentException) { available = false; }
             }
-            status = serverAvailable
-                ? "Bridge connected. Press Y to speak or type an English request."
-                : "Offline parser ready. Start the bridge to enable speech and LLM planning.";
+            serverAvailable = available;
+            healthCheckRunning = false;
+            nextHealthCheck = Time.unscaledTime + (available ? 30f : 8f);
+
+            // Only touch the visible status when nothing else is going on and the state changed.
+            bool idle = !requestInFlight && !recording && !HasPending && !HasQuestion;
+            if (idle && (!healthKnown || wasAvailable != available))
+                status = available
+                    ? "Bridge connected. Press Y to speak or type an English request."
+                    : "Offline mode. Retrying the bridge automatically; simple commands still work.";
+            healthKnown = true;
         }
 
         private IEnumerator RequestMicrophonePermission()
@@ -716,7 +736,7 @@ namespace MemoryRoom
                 case "cool":   sun = new Color(0.72f, 0.86f, 1f);  ambient = new Color(0.42f, 0.5f, 0.64f);  lampColor = new Color(0.8f, 0.9f, 1f);    sunLevel = 1.1f;  lampLevel = 0.8f; break;
                 case "dim":    sun = new Color(1f, 0.82f, 0.62f);  ambient = new Color(0.22f, 0.2f, 0.24f);  lampColor = new Color(1f, 0.72f, 0.42f);  sunLevel = 0.3f;  lampLevel = 1.8f; break;
                 case "bright": sun = new Color(1f, 0.98f, 0.94f);  ambient = new Color(0.68f, 0.7f, 0.76f);  lampColor = new Color(1f, 0.95f, 0.85f);  sunLevel = 1.6f;  lampLevel = 0.9f; break;
-                default:       sun = Color.white;                  ambient = new Color(0.52f, 0.55f, 0.62f); lampColor = new Color(1f, 0.88f, 0.62f);  sunLevel = 1.2f;  lampLevel = 1.0f; preset = "neutral"; break;
+                default:       sun = Color.white;                  ambient = new Color(0.66f, 0.67f, 0.71f); lampColor = new Color(1f, 0.88f, 0.62f);  sunLevel = 0.95f; lampLevel = 1.0f; preset = "neutral"; break;
             }
 
             GameObject sunObject = GameObject.Find("Main Light");
@@ -968,7 +988,8 @@ namespace MemoryRoom
 
         private static Material MakeMaterial(Color color, string materialName)
         {
-            Shader shader = Resources.Load<Shader>("NestraRuntimeColor")
+            Shader shader = Resources.Load<Shader>("NestraRuntimeLit")
+                ?? Resources.Load<Shader>("NestraRuntimeColor")
                 ?? Shader.Find("Universal Render Pipeline/Lit")
                 ?? Shader.Find("Standard");
             if (shader == null)
