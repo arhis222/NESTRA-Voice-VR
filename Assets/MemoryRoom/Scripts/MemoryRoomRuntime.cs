@@ -110,7 +110,9 @@ namespace MemoryRoom
             if (assistant == null)
                 assistant = gameObject.AddComponent<NestraVoiceAssistant>();
             nestraHud = NestraHud.Create(playerCamera, assistant);
+            NestraView.Main = playerCamera;
             assistant.NoteTextHandler = HandleNoteText;
+            assistant.DevCommandHandler = HandleDevCommand;
         }
 
         private void Update()
@@ -706,10 +708,18 @@ namespace MemoryRoom
             }
 
             UpdateGazeVisual();
+            if (demoMode)
+            {
+                rightRay.enabled = false;
+                if (rayReticle != null) rayReticle.gameObject.SetActive(false);
+                if (gazeDot != null) gazeDot.gameObject.SetActive(false);
+            }
+            else rightRay.enabled = true;
 
             if (preview != null && mode == ToolMode.Furniture)
             {
-                if (Physics.Raycast(ray, out hit, RayLength) && Vector3.Dot(hit.normal, Vector3.up) > 0.65f)
+                if (demoMode) preview.SetActive(false);
+                else if (Physics.Raycast(ray, out hit, RayLength) && Vector3.Dot(hit.normal, Vector3.up) > 0.65f)
                 {
                     preview.SetActive(true);
                     preview.transform.position = hit.point;
@@ -844,7 +854,16 @@ namespace MemoryRoom
             preview.name = "Placement Preview";
             preview.SetActive(true);
             foreach (Collider collider in preview.GetComponentsInChildren<Collider>()) collider.enabled = false;
-            foreach (Renderer renderer in preview.GetComponentsInChildren<Renderer>()) renderer.material = previewMaterial;
+            // Translucent hologram in the piece's real colour, like the assistant's previews.
+            Shader ghost = Resources.Load<Shader>("NestraGhost");
+            foreach (Renderer renderer in preview.GetComponentsInChildren<Renderer>())
+            {
+                if (ghost == null) { renderer.material = previewMaterial; continue; }
+                Color baseColor = renderer.sharedMaterial != null ? renderer.sharedMaterial.color : Color.white;
+                var material = new Material(ghost) { name = "Placement Ghost", color = new Color(baseColor.r, baseColor.g, baseColor.b, 0.5f) };
+                material.SetColor("_RimColor", new Color(0.3f, 0.85f, 1f, 1f));
+                renderer.sharedMaterial = material;
+            }
         }
 
         private bool furnitureTriggerHeld;
@@ -1027,6 +1046,124 @@ namespace MemoryRoom
         }
 
         /// <summary>Voice edit: "write call the electrician" sets the aimed note, or creates one with the Note tool.</summary>
+        /// <summary>
+        /// Developer steps used to script demos from the launch hook:
+        /// face (turn toward the room centre), stand=x,z (move there), mode=furniture|paint|note,
+        /// note=text (pin a note where you look), paint (draw a sample stroke), clearpaint.
+        /// </summary>
+        private void HandleDevCommand(string command)
+        {
+            int eq = command.IndexOf('=');
+            string key = (eq < 0 ? command : command.Substring(0, eq)).Trim().ToLowerInvariant();
+            string value = eq < 0 ? string.Empty : command.Substring(eq + 1).Trim();
+            // In demo mode the demo camera stands for the user's eyes.
+            Transform head = (NestraView.Main != null ? NestraView.Main : playerCamera).transform;
+            switch (key)
+            {
+                case "face":
+                {
+                    Vector3 toCentre = new Vector3(0f, 0f, 1.5f) - new Vector3(head.position.x, 0f, head.position.z);
+                    Vector3 forward = Vector3.ProjectOnPlane(head.forward, Vector3.up);
+                    float delta = Vector3.SignedAngle(forward, toCentre, Vector3.up);
+                    rig.RotateAround(head.position, Vector3.up, delta);
+                    break;
+                }
+                case "stand":
+                {
+                    string[] xz = value.Split(',');
+                    if (xz.Length == 2 &&
+                        float.TryParse(xz[0], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float x) &&
+                        float.TryParse(xz[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float z))
+                        rig.position += new Vector3(x - head.position.x, 0f, z - head.position.z);
+                    break;
+                }
+                case "demo":
+                    SetDemoMode(value != "0");
+                    break;
+                case "cam":
+                {
+                    string[] v = value.Split(',');
+                    float F(int i, float fallback) => i < v.Length && float.TryParse(v[i], System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture, out float r) ? r : fallback;
+                    if (demoCapture != null)
+                        demoCapture.SetPose(new Vector3(F(0, 0f), F(1, 1.55f), F(2, -3.2f)), F(3, 0f), F(4, 8f), F(5, 62f));
+                    break;
+                }
+                case "shot":
+                    if (demoCapture != null) demoCapture.Shot(value);
+                    break;
+                case "rec":
+                {
+                    string[] v = value.Split(',');
+                    if (demoCapture != null && v.Length >= 3 &&
+                        float.TryParse(v[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float seconds) &&
+                        float.TryParse(v[2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float fps))
+                        demoCapture.Record(v[0], seconds, fps);
+                    break;
+                }
+                case "help":
+                    if (int.TryParse(value, out int page) && nestraHud != null) nestraHud.SetHelpPage(page);
+                    break;
+                case "mode":
+                    SetMode(value.ToLowerInvariant() switch { "paint" => ToolMode.Paint, "note" => ToolMode.Note, _ => ToolMode.Furniture });
+                    break;
+                case "note":
+                    if (Physics.Raycast(head.position, head.forward, out RaycastHit hit, RayLength))
+                        lastNote = CreateNote(hit.point, hit.normal, value);
+                    break;
+                case "paint":
+                    DrawSampleStroke();
+                    break;
+                case "clearpaint":
+                    foreach (LineRenderer stroke in strokes) if (stroke != null) Destroy(stroke.gameObject);
+                    strokes.Clear();
+                    break;
+            }
+        }
+
+        private NestraDemoCapture demoCapture;
+        private bool demoMode;
+
+        /// <summary>Demo mode: a fixed virtual camera stands in for the headset for the HUD, gaze and captures.</summary>
+        private void SetDemoMode(bool on)
+        {
+            demoMode = on;
+            if (on && demoCapture == null) demoCapture = NestraDemoCapture.Create();
+            Camera view = on && demoCapture != null ? demoCapture.Cam : playerCamera;
+            NestraView.Main = view;
+            if (nestraHud != null)
+            {
+                nestraHud.SetHeadCamera(view);
+                nestraHud.SetScale(on ? 1.4f : 1f);
+            }
+        }
+
+        private void DrawSampleStroke()
+        {
+            Transform head = (NestraView.Main != null ? NestraView.Main : playerCamera).transform;
+            Vector3 forward = Vector3.ProjectOnPlane(head.forward, Vector3.up).normalized;
+            Vector3 right = Vector3.Cross(Vector3.up, forward);
+            // Stay in front of whatever wall is ahead.
+            float reach = Physics.Raycast(head.position, forward, out RaycastHit wall, 6f) ? Mathf.Min(1.6f, wall.distance - 0.15f) : 1.6f;
+            var go = new GameObject("Paint Stroke");
+            LineRenderer line = go.AddComponent<LineRenderer>();
+            line.material = MakeUnlitMaterial(new Color(1f, 0.28f, 0.18f), "Paint");
+            line.startWidth = line.endWidth = 0.025f;
+            line.numCapVertices = 6;
+            line.numCornerVertices = 4;
+            line.useWorldSpace = true;
+            const int steps = 40;
+            line.positionCount = steps;
+            for (int i = 0; i < steps; i++)
+            {
+                float t = i / (steps - 1f);
+                Vector3 p = head.position + forward * reach + right * Mathf.Lerp(-0.5f, 0.5f, t);
+                p.y = head.position.y - 0.1f + Mathf.Sin(t * Mathf.PI * 2f) * 0.12f;
+                line.SetPosition(i, p);
+            }
+            strokes.Add(line);
+        }
+
         private bool HandleNoteText(string text)
         {
             NoteMarker target = AimedNote();

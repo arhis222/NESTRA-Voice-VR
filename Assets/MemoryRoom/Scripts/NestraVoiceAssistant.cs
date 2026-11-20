@@ -478,6 +478,9 @@ namespace MemoryRoom
         /// <summary>Set by the room: applies dictated text to the aimed note. Returns false if there is no note to edit.</summary>
         public Func<string, bool> NoteTextHandler;
 
+        /// <summary>Developer steps from the launch hook ("@face", "@mode=paint"...). Set by the room.</summary>
+        public Action<string> DevCommandHandler;
+
         private bool healthCheckRunning;
         private bool healthKnown;
         private float nextHealthCheck;
@@ -529,10 +532,24 @@ namespace MemoryRoom
             if (string.IsNullOrWhiteSpace(command)) yield break;
             yield return new WaitForSecondsRealtime(5f);
             // Several commands can be chained with "||" (for example "add two chairs||confirm||remove ...").
-            foreach (string part in command.Split(new[] { "||" }, StringSplitOptions.RemoveEmptyEntries))
+            foreach (string raw in command.Split(new[] { "||" }, StringSplitOptions.RemoveEmptyEntries))
             {
+                string part = raw.Trim();
                 while (requestInFlight) yield return null;
-                SubmitCommand(part.Trim());
+                if (part.StartsWith("wait=", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (float.TryParse(part.Substring(5), System.Globalization.NumberStyles.Float,
+                            System.Globalization.CultureInfo.InvariantCulture, out float seconds))
+                        yield return new WaitForSecondsRealtime(seconds);
+                    continue;
+                }
+                if (part.StartsWith("@"))
+                {
+                    DevCommandHandler?.Invoke(part.Substring(1));   // room-level steps such as @face or @mode=note
+                    yield return new WaitForSecondsRealtime(0.5f);
+                    continue;
+                }
+                SubmitCommand(part);
                 yield return new WaitForSecondsRealtime(4f);
             }
         }
@@ -774,7 +791,7 @@ namespace MemoryRoom
                 position = FindFreeSpot(center, gap, selfRadius, mover, side);
                 return true;
             }
-            Camera camera = FindAnyObjectByType<Camera>();
+            Camera camera = NestraView.Main;
             Vector3 preferred = camera != null ? camera.transform.position - center : Vector3.back;
             preferred.y = 0f;
             if (relation == "in_front_of")
@@ -884,7 +901,7 @@ namespace MemoryRoom
         {
             direction = Vector3.zero;
             if (string.IsNullOrWhiteSpace(name)) return false;
-            Camera camera = FindAnyObjectByType<Camera>();
+            Camera camera = NestraView.Main;
             Vector3 forward = planScene != null ? planScene.playerForward.ToVector3()
                 : camera != null ? camera.transform.forward : Vector3.forward;
             Vector3 player = planScene != null ? planScene.playerPosition.ToVector3()
@@ -924,7 +941,7 @@ namespace MemoryRoom
             spot = Vector3.zero;
             string name = (action.moveDirection ?? string.Empty).Trim().ToLowerInvariant();
             if (name is not ("left" or "right" or "forward" or "backward")) return false;
-            Camera camera = FindAnyObjectByType<Camera>();
+            Camera camera = NestraView.Main;
             Vector3 player = planScene != null ? planScene.playerPosition.ToVector3() : camera != null ? camera.transform.position : Vector3.zero;
             player.y = 0f;
             if (!TryPlayerDirection(name, player, out Vector3 direction)) return false;
@@ -954,7 +971,7 @@ namespace MemoryRoom
 
         public NestraSceneSnapshot CaptureScene()
         {
-            Camera camera = FindAnyObjectByType<Camera>();
+            Camera camera = NestraView.Main;
             var snapshot = new NestraSceneSnapshot {
                 gazeTargetId = GetGazeTargetId(),
                 playerPosition = NestraVector3.From(camera != null ? camera.transform.position : Vector3.zero),
@@ -1219,13 +1236,13 @@ namespace MemoryRoom
 
         private Vector3 FindOpenPosition(int offset)
         {
-            Vector3 origin = FindAnyObjectByType<Camera>()?.transform.position ?? Vector3.zero;
+            Vector3 origin = NestraView.Main?.transform.position ?? Vector3.zero;
             return new Vector3(Mathf.Clamp(origin.x + (offset - 1) * 0.8f, -2.8f, 2.8f), 0f, Mathf.Clamp(origin.z + 2.2f, -2.8f, 2.8f));
         }
 
         private string GetGazeTargetId()
         {
-            Camera camera = FindAnyObjectByType<Camera>();
+            Camera camera = NestraView.Main;
             if (camera == null) return "";
             if (!Physics.Raycast(camera.transform.position, camera.transform.forward, out RaycastHit hit, 12f)) return "";
             FurnitureMarker marker = hit.collider.GetComponentInParent<FurnitureMarker>();
@@ -1309,6 +1326,12 @@ namespace MemoryRoom
         {
             if (device.isValid) device.SendHapticImpulse(0u, amplitude, duration);
         }
+    }
+
+    /// <summary>The camera that stands for the user's eyes (the headset, or the demo camera during demos).</summary>
+    public static class NestraView
+    {
+        public static Camera Main;
     }
 
     /// <summary>

@@ -73,7 +73,8 @@ ACTION_SCHEMA = {
 
 SYSTEM_PROMPT = """You are the NESTRA Voice planner for a VR interior-design application.
 Convert a request, written or spoken in any language, into a small, safe list of scene actions.
-Write assistantMessage in the same language as the request.
+Write assistantMessage in the language of the command: English for an English command, French for a French
+command, Turkish for a Turkish one, and so on. Never switch to another language.
 Use only object IDs and furniture kinds present in the scene unless the user asks to add an item.
 Each scene object has: id, kind, color, position, distance (metres from the player), bearing (direction
 relative to where the player faces: front, front-left, left, behind...), region (place in the room, for example

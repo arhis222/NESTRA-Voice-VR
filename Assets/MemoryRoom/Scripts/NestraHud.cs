@@ -43,6 +43,15 @@ namespace MemoryRoom
         private float lastChange = -100f;
         private float helpAutoHideAt;
 
+        /// <summary>Enlarges the whole HUD (used for screenshots taken with a narrower field of view).</summary>
+        public void SetScale(float scale) => uiScale = Mathf.Max(0.5f, scale);
+
+        // Panels grow in place (their distance stays the same), so they look larger on screen.
+        private float uiScale = 1f;
+
+        /// <summary>Attaches the HUD to another camera (used by the demo camera).</summary>
+        public void SetHeadCamera(Camera camera) => headCamera = camera;
+
         public static NestraHud Create(Camera camera, NestraVoiceAssistant assistant)
         {
             var host = new GameObject("NESTRA HUD");
@@ -56,6 +65,13 @@ namespace MemoryRoom
         {
             toolLine = tool;
             pointerLine = pointer;
+        }
+
+        /// <summary>Shows a manual page directly (0 closed, 1 controls, 2 voice commands). Used by demo scripts.</summary>
+        public void SetHelpPage(int page)
+        {
+            helpPage = Mathf.Clamp(page, 0, 2);
+            helpAutoHideAt = 0f;
         }
 
         public bool ToggleHelp()
@@ -188,7 +204,7 @@ namespace MemoryRoom
 
             // Compact and low in the view so it never covers what the user is working on.
             card.Layout(blocks, accent, 0.5f, 0.8f, 0.02f);
-            card.Place(anchor, new Vector3(0f, -0.3f, PanelDistance));
+            card.Place(anchor, new Vector3(0f, -0.3f + (uiScale - 1f) * 0.3f, PanelDistance));
         }
 
         private void UpdateHelp()
@@ -399,6 +415,7 @@ namespace MemoryRoom
             {
                 root.localPosition = anchorLocalPosition;
                 root.localRotation = Quaternion.identity;
+                root.localScale = Vector3.one * owner.uiScale;
             }
 
             public void Layout(List<Block> blocks, Color accent, float minWidth, float maxWidth, float gap)
