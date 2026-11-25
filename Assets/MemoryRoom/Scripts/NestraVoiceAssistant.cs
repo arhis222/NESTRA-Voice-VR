@@ -290,23 +290,31 @@ namespace MemoryRoom
         private void SubmitCommand(string command, NestraSceneSnapshot context)
         {
             if (requestInFlight || string.IsNullOrWhiteSpace(command)) return;
-            string normalized = command.Trim().TrimEnd('.', '?', '!').ToLowerInvariant();
+            // Spoken words are normalised (punctuation, quotes, apostrophes) before the local shortcuts.
+            string normalized = command.Trim().Trim('"', '“', '”', '«', '»', ' ').TrimEnd('.', '?', '!', ',', '…')
+                .Replace('’', '\'').ToLowerInvariant();
             lastTranscript = command.Trim();
 
-            if (normalized is "cancel" or "no" or "discard it" or "annule" or "annuler" or "non" or "iptal" or "hayır" or "hayir")
+            // Undo / confirm / cancel are handled here, in several languages, never by the LLM.
+            // "annule" and "cancel" mean cancel while a preview is open, and undo once it was applied.
+            if (UndoWords.IsMatch(normalized) || (CancelWords.IsMatch(normalized) && !HasPending && !HasQuestion && undoSnapshot != null))
+            {
+                if (HasPending || HasQuestion) CancelInteraction();
+                else
+                {
+                    ClearConversation();
+                    UndoLastChange();
+                }
+                return;
+            }
+            if (CancelWords.IsMatch(normalized))
             {
                 CancelInteraction();
                 return;
             }
-            if (!HasQuestion && (normalized is "confirm" or "yes" or "apply it" or "oui" or "confirme" or "confirmer" or "valide" or "evet" or "onayla" or "tamam"))
+            if (!HasQuestion && ConfirmWords.IsMatch(normalized))
             {
                 ConfirmPreview();
-                return;
-            }
-            if (normalized is "undo" or "undo it" or "undo that" or "annule tout" or "défaire" or "defaire" or "geri al")
-            {
-                ClearConversation();
-                UndoLastChange();
                 return;
             }
             if (HasPending)
@@ -487,6 +495,21 @@ namespace MemoryRoom
 
         /// <summary>Developer steps from the launch hook ("@face", "@mode=paint"...). Set by the room.</summary>
         public Action<string> DevCommandHandler;
+
+        private const RegexOptions Loose = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
+
+        private static readonly Regex UndoWords = new(
+            @"^(?:please |s'il te pla[iî]t |s'il vous pla[iî]t )?(?:undo(?: (?:it|that|this|the last (?:change|action|one)))?|revert(?: (?:it|that|the last change))?|go back|take (?:it|that) back|restore(?: the)? (?:previous|last)(?: state| layout)?|"
+            + @"d[ée]faire(?: (?:ça|cela|[çc]a|la derni[eè]re (?:modification|action)|le dernier changement))?|annule(?:r)? (?:ça|cela|[çc]a|tout|la derni[eè]re (?:modification|action)|le dernier changement|la modification)|"
+            + @"retour en arri[eè]re|reviens en arri[eè]re|reviens|reviens en arri[eè]re|remets? comme avant|reprends comme avant|"
+            + @"geri al|son de[gğ]i[sş]ikli[gğ]i geri al|[öo]nceki hale d[öo]n)$", Loose);
+
+        private static readonly Regex CancelWords = new(
+            @"^(?:cancel(?: it| that)?|no|nope|discard(?: it)?|never ?mind|non|annule(?:r)?|laisse tomber|oublie|hay[ıi]r|iptal(?: et)?|vazge[cç])$", Loose);
+
+        private static readonly Regex ConfirmWords = new(
+            @"^(?:please |s'il te pla[iî]t |s'il vous pla[iî]t )?(?:confirm(?: it| that)?|yes(?: please)?|apply(?: it| that)?|do it|go ahead|ok(?:ay)?|"
+            + @"oui|confirme(?:r)?|valide(?:r)?|applique(?:r)?|d'accord|vas-y|c'est bon|evet|onayla|uygula|tamam)$", Loose);
 
         private bool healthCheckRunning;
         private bool healthKnown;
