@@ -186,6 +186,8 @@ namespace MemoryRoom
         private AudioClip recordingClip;
         private InputDevice leftDevice;
         private bool previousVoiceButton;
+        private bool previousUndoClick;
+        private InputDevice rightDevice;
         private bool previousConfirmButton;
         private bool previousCancelButton;
         private NestraSceneSnapshot pendingBefore;
@@ -224,8 +226,13 @@ namespace MemoryRoom
                 ConfirmPreview();
             if (cancelButton && !previousCancelButton && (HasPending || HasQuestion))
                 CancelInteraction();
-            if (!requestInFlight && !recording && Input.GetKeyDown(KeyCode.U))
+            // Undo: right stick click on the Quest (the right Meta button belongs to the system and cannot
+            // be read by apps), U on a keyboard, or say "undo".
+            if (!rightDevice.isValid) rightDevice = InputDevices.GetDeviceAtXRNode(XRNode.RightHand);
+            bool undoClick = ReadButton(rightDevice, CommonUsages.primary2DAxisClick);
+            if (!requestInFlight && !recording && ((undoClick && !previousUndoClick) || Input.GetKeyDown(KeyCode.U)))
                 UndoLastChange();
+            previousUndoClick = undoClick;
 
             if (Time.unscaledTime >= nextHealthCheck && !healthCheckRunning && !requestInFlight && !recording)
             {
@@ -609,7 +616,7 @@ namespace MemoryRoom
             RestoreSnapshot(pendingAfter);
             pendingBefore = null;
             pendingAfter = null;
-            status = "Changes applied. Say “undo” or press U to restore the previous layout.";
+            status = "Changes applied. Say “undo” or click the right stick to restore the previous layout.";
             SendHaptic(leftDevice, 0.45f, 0.09f);
         }
 

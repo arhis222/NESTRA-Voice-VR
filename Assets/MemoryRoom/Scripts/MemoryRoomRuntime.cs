@@ -366,9 +366,10 @@ namespace MemoryRoom
 
         private void UpdateHudToggles()
         {
-            bool stickRight = ReadButton(rightDevice, CommonUsages.primary2DAxisClick) || Input.GetKey(KeyCode.P);
-            bool stickLeft = ReadButton(leftDevice, CommonUsages.menuButton) ||
-                             ReadButton(leftDevice, CommonUsages.primary2DAxisClick) || Input.GetKey(KeyCode.H);
+            // Right stick click is "undo" (handled by the assistant); the left stick click toggles the centre pointer.
+            bool stickRight = ReadButton(leftDevice, CommonUsages.primary2DAxisClick) || Input.GetKey(KeyCode.P);
+            // The manual opens with the Menu button (or H on a keyboard).
+            bool stickLeft = ReadButton(leftDevice, CommonUsages.menuButton) || Input.GetKey(KeyCode.H);
 
             if (stickRight && !previousStickRight) showGaze = !showGaze;
             if (stickLeft && !previousStickLeft && nestraHud != null)
